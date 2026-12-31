@@ -2,6 +2,7 @@
 # 檔案名稱: pages/1_Account_Management.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 庫存與已實現損益可依證券戶檢視；缺股價時不再顯示虧損 100%
 # 2025-11-24 15:10:00: [Fix] 修正詳細交易紀錄表格未連動個股篩選的問題
 # 2025-11-24 14:50:00: [Fix] 修復 Tab 2 個股損益查詢功能，確保選項正確載入
 # ==============================================================================
@@ -174,20 +175,44 @@ with st.sidebar:
 # 3. 主畫面：分頁檢視
 # ==============================================================================
 
+ALL_ACCOUNTS = "全部 (合計)"
+df_fifo = logic.calculate_fifo_report(df_raw) if not df_raw.empty else pd.DataFrame()
+df_realized_source = logic.calculate_realized_report(df_raw) if not df_raw.empty else pd.DataFrame()
+
+used_accounts = list(logic.calculate_account_balances(df_raw))
+for part in (df_fifo, df_realized_source):
+    if not part.empty: used_accounts += [a for a in part['交易帳戶'].unique() if a not in used_accounts]
+view_account = st.selectbox("🏦 檢視證券戶 (套用於持股庫存與獲利分析)", [ALL_ACCOUNTS] + used_accounts)
+
+if view_account != ALL_ACCOUNTS:
+    if not df_fifo.empty: df_fifo = df_fifo[df_fifo['交易帳戶'] == view_account]
+    if not df_realized_source.empty:
+        df_realized_source = df_realized_source[df_realized_source['交易帳戶'] == view_account].copy()
+
 tab1, tab2, tab3 = st.tabs(["📋 持股庫存 (明細)", "📉 獲利分析 (已實現)", "📂 原始資料庫"])
 
 # --- Tab 1: 持股庫存 ---
 with tab1:
     if not df_raw.empty:
-        df_fifo = logic.calculate_fifo_report(df_raw)
         current_prices = st.session_state.get("realtime_prices", {})
         ta_data = st.session_state.get("ta_data", {})
-        df_unrealized = logic.calculate_unrealized_pnl(df_fifo, current_prices)
+        df_unrealized = logic.combine_accounts(logic.calculate_unrealized_pnl(df_fifo, current_prices))
         
         if not df_unrealized.empty:
+            totals = logic.summarize_portfolio(df_unrealized)
+            c1, c2, c3 = st.columns(3)
+            c1.metric("持股成本", f"${totals['cost']:,.0f}")
+            c2.metric("股票市值" + (" (含成本估算)" if totals['missing'] else ""), f"${totals['market_value']:,.0f}")
+            c3.metric(
+                "未實現損益", "尚未更新" if totals['pnl'] is None else f"${totals['pnl']:,.0f}",
+                delta=None if totals['pnl'] is None else f"{totals['return_pct']:.2f}%", delta_color="inverse"
+            )
+            if totals['missing']:
+                st.warning(f"有 {len(totals['missing'])} 檔股票沒有股價，暫時無法計算損益 (欄位顯示 None)。請到首頁按「更新股價」。")
+
             # 技術指標
             df_unrealized['技術訊號'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('Signal', '-'))
-            df_unrealized['月線(20MA)'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('MA20', 0))
+            df_unrealized['月線(20MA)'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('MA20') or float('nan'))
 
             # 虧損警示
             loss_threshold = -20.0
@@ -219,7 +244,7 @@ with tab1:
             
             st.dataframe(
                 df_unrealized[final_cols].style
-                .format(format_dict)
+                .format(format_dict, na_rep="—")
                 .map(color_pnl, subset=['未實現損益']) 
                 .map(highlight_danger, subset=['報酬率 (%)']), 
                 use_container_width=True, height=600
@@ -232,7 +257,7 @@ with tab1:
 # --- Tab 2: 獲利分析 (包含個股查詢) ---
 with tab2:
     if not df_raw.empty:
-        df_realized_all = logic.calculate_realized_report(df_raw)
+        df_realized_all = df_realized_source
         if not df_realized_all.empty:
             df_realized_all['交易日期'] = pd.to_datetime(df_realized_all['交易日期']).dt.date
             all_years = sorted(df_realized_all['年'].unique().tolist(), reverse=True)
@@ -298,7 +323,7 @@ with tab2:
                 with st.expander("查看詳細交易紀錄", expanded=True):
                     # [Fix] 這裡改用 df_filtered_view (經過篩選的資料)
                     st.dataframe(
-                        df_filtered_view[['交易日期', '股票', '交易類別', '已實現損益', '報酬率 (%)', '本金(成本)']]
+                        df_filtered_view[['交易日期', '交易帳戶', '股票', '交易類別', '已實現損益', '報酬率 (%)', '本金(成本)']]
                         .style.format({
                             "已實現損益": "{:,.0f}", "本金(成本)": "{:,.0f}", "報酬率 (%)": "{:,.2f}%"
                         })
