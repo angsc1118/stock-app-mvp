@@ -2,6 +2,7 @@
 # 檔案名稱: database.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 讀取時保留股票代號的前導零 (0050 不再變成 50)
 # 2025-11-24 11:10:00: [Fix] 修正 save_transaction 寫入位置錯誤 (改用指定列號寫入，避免 append_row 誤判)
 # 2025-11-23: [Update] 新增 load_mp_table 函式，讀取盤中量能倍數表
 # ==============================================================================
@@ -10,6 +11,7 @@ import streamlit as st
 import pandas as pd
 import gspread
 from google.oauth2.service_account import Credentials
+from gspread.utils import numericise
 import logic  # 匯入邏輯層
 
 # --- 常數設定 ---
@@ -44,13 +46,23 @@ def get_worksheet(sheet_name):
         print(f"無法開啟工作表 '{sheet_name}': {e}")
         return None
 
+def _read_records(ws, id_cols=('股票代號',)):
+    """
+    同 ws.get_all_records()，但股票代號欄位保留為文字。
+    gspread 預設會把 "0050" 轉成數字 50，導致前導零遺失。
+    """
+    return [
+        {k: logic.normalize_stock_id(v) if str(k).strip() in id_cols else numericise(v) for k, v in row.items()}
+        for row in ws.get_all_records(numericise_ignore=['all'])
+    ]
+
 # --- 讀取股票代碼表 ---
 @st.cache_data(ttl=3600)
 def get_stock_info_map():
     ws = get_worksheet(INDEX_SHEET_NAME)
     if not ws: return {}
     try:
-        data = ws.get_all_records()
+        data = _read_records(ws, id_cols=('symbol', 'Symbol'))
         stock_map = {}
         for row in data:
             symbol = str(row.get('symbol', row.get('Symbol', ''))).strip()
@@ -82,7 +94,7 @@ def load_data():
     ws = get_worksheet(SHEET_NAME)
     if not ws: return pd.DataFrame()
     try:
-        data = ws.get_all_records()
+        data = _read_records(ws)
         return pd.DataFrame(data)
     except Exception as e:
         st.error(f"讀取交易紀錄失敗: {e}")
@@ -178,7 +190,7 @@ def load_watchlist():
     ws = get_worksheet(WATCHLIST_SHEET_NAME)
     if not ws: return pd.DataFrame()
     try:
-        data = ws.get_all_records()
+        data = _read_records(ws)
         return pd.DataFrame(data)
     except Exception as e:
         print(f"Warning: 讀取自選股失敗: {e}")
