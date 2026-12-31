@@ -195,6 +195,12 @@ def render_dashboard(df_raw, auto_refresh=False):
         df_history['日期'] = pd.to_datetime(df_history['日期'])
         df_history = df_history.sort_values('日期').drop_duplicates(subset=['日期'], keep='last')
         
+        latest = df_history['日期'].iloc[-1].date()
+        st.caption(f"最近一筆紀錄：{latest}（每個交易日收盤後自動記錄）")
+        # 連假最長約 10 天，超過 14 天代表自動記錄可能已停止
+        if ((datetime.utcnow() + timedelta(hours=8)).date() - latest).days > 14:
+            st.warning("資產已超過 14 天沒有自動記錄，請到 GitHub 儲存庫的 Actions 頁面查看「每日資產快照」是否停用或失敗。")
+
         # [UI優化] 線圖顏色調整
         fig_trend = px.line(df_history, x='日期', y='總資產', markers=True)
         fig_trend.update_traces(line_color='#1E88E5', line_width=3, marker_size=8) # 使用穩重的藍色

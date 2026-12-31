@@ -113,3 +113,13 @@ def test_monitor_change_percent(env, monkeypatch, change, expected):
 
 def test_debug_page_runs(env):
     run('pages/9_Debug_Tool.py')
+
+
+@pytest.mark.parametrize('days_ago,warned', [(3, False), (20, True)])
+def test_stale_history_warning(env, monkeypatch, days_ago, warned):
+    day = pd.Timestamp.now('Asia/Taipei').date() - pd.Timedelta(days=days_ago)
+    monkeypatch.setattr(database, 'load_asset_history',
+                        lambda: pd.DataFrame({'日期': [str(day)], '總資產': [100]}))
+    at = run()
+    assert any('14 天' in w.value for w in at.warning) == warned
+    assert any(str(day) in c.value for c in at.caption)
