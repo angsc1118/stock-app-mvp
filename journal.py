@@ -5,8 +5,6 @@
 # 只做運算，不連線 Google Sheets，也不依賴 Streamlit。
 # ==============================================================================
 
-from collections import deque
-
 import pandas as pd
 
 import logic
@@ -78,51 +76,30 @@ def latest_entries(df_journal):
 
 
 def match_trades(df):
-    """依證券戶分開、先進先出，把每筆賣出拆成對應的買進批次。不修改傳入的資料。"""
+    """把每筆賣出拆成對應的買進批次，每批一列。配對規則與已實現損益共用 logic.run_fifo。"""
     if df is None or df.empty:
         return pd.DataFrame(columns=LEG_COLUMNS)
-    df = df.copy()
-    df.columns = df.columns.str.strip()
-    df["交易日期"] = pd.to_datetime(df["交易日期"])
-    df["_order"] = df["交易類別"].apply(logic._get_action_sort_order)
-    df = df.sort_values(by=["交易日期", "_order"], kind="stable")
+    df = df.rename(columns=lambda c: str(c).strip())
+    notes = {_text(r.get("交易ID")): _text(r.get("備註")) for r in df.to_dict("records")}
+    notes.pop("", None)
 
-    lots, legs = {}, []
-    for row in df.to_dict("records"):
-        action = _text(row.get("交易類別"))
-        if action not in ("買進", "現金增資", "股票股利", "賣出"):
+    legs = []
+    for sale in logic.run_fifo(df)["sales"]:
+        if sale["qty"] <= 0:
             continue
-        sid, account = _text(row.get("股票代號")), _text(row.get("交易帳戶"))
-        qty, price = logic._safe_float(row.get("股數")), logic._safe_float(row.get("單價"))
-        costs = logic._safe_float(row.get("手續費")) + logic._safe_float(row.get("其他費用"))
-        if qty <= 0:
-            continue
-        queue = lots.setdefault((account, sid), deque())
-
-        if action != "賣出":
-            gross = 0 if action == "股票股利" else qty * price
-            queue.append({"id": _text(row.get("交易ID")), "date": row["交易日期"], "qty": qty, "note": _text(row.get("備註")),
-                          "price": 0 if action == "股票股利" else price, "unit_cost": (gross + costs) / qty})
-            continue
-
-        unit_net = (qty * price - costs - logic._safe_float(row.get("交易稅"))) / qty
-        remaining = qty
-        while remaining > 1e-9:
-            lot = queue[0] if queue else None
-            used = min(remaining, lot["qty"]) if lot else remaining
-            legs.append({
-                "賣出交易ID": _text(row.get("交易ID")), "買進交易ID": lot["id"] if lot else "",
-                "交易帳戶": account, "股票代號": sid, "股票名稱": _text(row.get("股票名稱")),
-                "買進日期": lot["date"] if lot else pd.NaT, "賣出日期": row["交易日期"],
-                "股數": used, "買進價": lot["price"] if lot else None, "賣出價": price,
-                "損益": used * (unit_net - (lot["unit_cost"] if lot else 0)),
-                "買進備註": lot["note"] if lot else "", "賣出備註": _text(row.get("備註")),
-            })
-            remaining -= used
-            if lot:
-                lot["qty"] -= used
-                if lot["qty"] <= 1e-9:
-                    queue.popleft()
+        unit_net = sale["net_proceeds"] / sale["qty"]
+        common = {"賣出交易ID": sale["txn_id"], "交易帳戶": sale["account"], "股票代號": sale["stock_id"],
+                  "股票名稱": sale["name"], "賣出日期": sale["date"], "賣出價": sale["price"],
+                  "賣出備註": notes.get(sale["txn_id"], "")}
+        for lot in sale["matches"]:
+            legs.append({**common, "買進交易ID": lot["txn_id"], "買進日期": lot["date"], "股數": lot["qty"],
+                         "買進價": 0 if lot["action"] == "股票股利" else lot["price"],
+                         "損益": lot["qty"] * (unit_net - lot["unit_cost"]),
+                         "買進備註": notes.get(lot["txn_id"], "")})
+        if sale["unmatched_qty"]:
+            # 沒有成本可算，損益留空，與獲利分析頁不計入的做法一致
+            legs.append({**common, "買進交易ID": "", "買進日期": pd.NaT, "股數": sale["unmatched_qty"],
+                         "買進價": None, "損益": None, "買進備註": ""})
     return pd.DataFrame(legs, columns=LEG_COLUMNS)
 
 

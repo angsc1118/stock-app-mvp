@@ -93,7 +93,7 @@ def test_match_is_fifo_per_account():
 def test_profit_matches_realized_report():
     df = pd.DataFrame([txn("A1", "2025-01-01", "買進", 1000, 100.0), txn("D", "2025-01-02", "股票股利", 100, 0),
                        txn("A2", "2025-01-03", "買進", 1000, 110.0), txn("S1", "2025-01-04", "賣出", 1050, 120.0),
-                       txn("S2", "2025-01-05", "賣出", 500, 90.0)], columns=HEADER)
+                       txn("S2", "2025-01-05", "賣出", 500, 90.0), txn("S3", "2025-01-06", "賣出", 1000, 95.0)], columns=HEADER)
     report = logic.calculate_realized_report(df.copy())["已實現損益"].tolist()
     legs = journal.match_trades(df).groupby("賣出交易ID")["損益"].sum()
     assert [int(v) for v in legs] == report
