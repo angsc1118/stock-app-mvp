@@ -3,6 +3,8 @@
 # 
 # 修改歷程:
 # 2026-12-31: [Fix] 庫存與損益改依證券戶分開做 FIFO；缺股價不再當成 0 元；保留代號前導零
+# 2025-12-11 14:00:00: [Feat] 第四階段：目標進度增加時間維度運算 (Time Pacer)
+# 2025-12-11 13:30:00: [Feat] 第三階段：支援「還款」邏輯 (視為負向現金流)
 # 2025-11-24 17:10:00: [Fix] 修正 calculate_volume_ratio 量比公式；統一單位為「張」(將 Vol10 除以 1000)
 # 2025-11-24 13:00:00: [Fix] 強化 calculate_account_balances，使用 regex 強制清除 $ 與 , 避免字串串接錯誤
 # 2025-11-24 09:45:00: [Fix] 強制同日交易排序：先買進後賣出
@@ -46,7 +48,7 @@ def calculate_fees(qty, price, action, discount=1.0, stock_id=""):
         net_cash_flow = gross_amount - total_fees
     elif action == '入金':
         net_cash_flow = gross_amount
-    elif action == '出金':
+    elif action in ['出金', '還款']:
         net_cash_flow = -gross_amount
         
     return {
@@ -112,6 +114,7 @@ def run_fifo(df):
       dividends: 現金股利
       names:     {代號: 股票名稱}
     """
+    if df.empty: return {'open_lots': {}, 'sales': [], 'dividends': [], 'names': {}}
     df = df.copy()
     df.columns = df.columns.str.strip()
     df['交易日期'] = pd.to_datetime(df['交易日期'])
@@ -122,7 +125,7 @@ def run_fifo(df):
 
     for _, row in df.iterrows():
         action = row.get('交易類別', '')
-        if action in ['入金', '出金']: continue
+        if action in ['入金', '出金', '還款']: continue
         sid = normalize_stock_id(row.get('股票代號', ''))
         name = str(row.get('股票名稱', '')).strip()
         account = normalize_account(row.get('交易帳戶', ''))
@@ -357,3 +360,105 @@ def calculate_volume_ratio(current_vol, vol_10ma, multiplier):
         
     ratio = est_vol / vol_10ma_sheets
     return int(est_vol), round(ratio, 2)
+
+# --- [Updated] 目標進度運算 (含時間維度 + 獲利目標自動追蹤) ---
+def calculate_goal_progress(df_goals, df_txn):
+    if df_goals.empty: return []
+
+    # 1. 預先計算資料：還款累計
+    current_repay_map = {}
+    if not df_txn.empty:
+        df_repay = df_txn[df_txn['交易類別'] == '還款'].copy()
+        if not df_repay.empty:
+            df_repay['淨收付金額'] = pd.to_numeric(df_repay['淨收付金額'].astype(str).str.replace(',', ''), errors='coerce').abs()
+            current_repay_map = df_repay.groupby('股票名稱')['淨收付金額'].sum().to_dict()
+
+    # 2. 預先計算資料：已實現損益 (供獲利目標使用)
+    df_realized = calculate_realized_report(df_txn)
+    if not df_realized.empty:
+        # 確保日期格式為 datetime 以便比較
+        df_realized['交易日期'] = pd.to_datetime(df_realized['交易日期'])
+
+    goals_data = []
+    today = datetime.now()
+
+    for _, row in df_goals.iterrows():
+        name = str(row.get('目標名稱', '')).strip()
+        target = float(row.get('目標金額', 0))
+        goal_type = str(row.get('目標類型', '還款')).strip() # 讀取類型
+        
+        if target <= 0: continue
+        
+        current = 0.0
+        start_date_str = str(row.get('起始日期', ''))
+        end_date_str = str(row.get('截止日期', ''))
+        
+        # --- 分流邏輯 ---
+        if goal_type == '獲利':
+            # 獲利型：計算區間內的已實現損益
+            if not df_realized.empty:
+                try:
+                    s_dt = pd.to_datetime(start_date_str)
+                    e_dt = pd.to_datetime(end_date_str)
+                    # 篩選日期區間
+                    mask = (df_realized['交易日期'] >= s_dt) & (df_realized['交易日期'] <= e_dt)
+                    profit_sum = df_realized.loc[mask, '已實現損益'].sum()
+                    # 若虧損 (負值)，顯示 0 (依需求不顯示負進度)
+                    current = max(0, profit_sum)
+                except:
+                    current = 0
+        else:
+            # 還款型 (預設)：讀取還款累計 Map
+            current = current_repay_map.get(name, 0.0)
+        
+        # --- 通用進度計算 ---
+        pct = (current / target) * 100
+        if pct > 100: pct = 100
+        
+        # 時間維度計算
+        time_info = {
+            'has_date': False,
+            'time_pct': 0,
+            'remaining_months': 0,
+            'monthly_needed': 0,
+            'status': 'normal'
+        }
+        
+        try:
+            start_dt = pd.to_datetime(start_date_str)
+            end_dt = pd.to_datetime(end_date_str)
+            
+            if pd.notna(start_dt) and pd.notna(end_dt) and end_dt > start_dt:
+                time_info['has_date'] = True
+                total_days = (end_dt - start_dt).days
+                elapsed_days = (today - start_dt).days
+                
+                if elapsed_days < 0: t_pct = 0
+                elif elapsed_days > total_days: t_pct = 100
+                else: t_pct = (elapsed_days / total_days) * 100
+                
+                time_info['time_pct'] = t_pct
+                
+                # 落後判斷 (寬容 5%)
+                if pct < (t_pct - 5): time_info['status'] = 'behind'
+                elif pct > (t_pct + 5): time_info['status'] = 'ahead'
+                
+                # 剩餘所需計算
+                if current < target and end_dt > today:
+                    remaining_days = (end_dt - today).days
+                    remaining_months = max(remaining_days / 30, 1)
+                    monthly_needed = (target - current) / remaining_months
+                    time_info['remaining_months'] = remaining_months
+                    time_info['monthly_needed'] = monthly_needed
+        except:
+            pass
+
+        goals_data.append({
+            'name': name,
+            'target': target,
+            'current': current,
+            'percent': pct,
+            'time_info': time_info
+        })
+        
+    return goals_data

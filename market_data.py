@@ -2,10 +2,10 @@
 # 檔案名稱: market_data.py
 # 
 # 修改歷程:
-# 2026-12-31: [Fix] 股價抓不到時回傳 None 而非 0；新增 refresh_prices 供手動與自動更新共用
-# 2025-11-23 19:53:00: [Update] 調整盤中戰情監控；現價移除$；格式套用千分位；10MA量改為張數
-# 2025-11-23: [Update] get_technical_analysis 增加回傳 debug_info (歷史資料末3筆)
-# 2025-11-23: [Fix] 修正 Vol10 計算邏輯 (排除當日、單位檢查)；加入除錯 Log
+# 2026-12-31: [Fix] 股價抓不到時回傳 None 而非 0；新增 refresh_prices，更新失敗時沿用前次股價並提示
+# 2025-12-04 16:30:00: [UI] 導入視覺優化方案：使用紅綠圓形(🔴/🟢)、天氣符號(🌤️/🌧️)與火箭(🚀)
+# 2025-12-03 14:10:00: [Feat] 新增「月線趨勢判斷」：比較末兩日 MA20
+# 2025-12-02 08:30:00: [Fix] 新增「昨收價回退機制 (Fallback)」
 # ==============================================================================
 
 import streamlit as st
@@ -13,6 +13,18 @@ import requests
 import time
 import pandas as pd
 from datetime import datetime, timedelta
+
+# --- 視覺規範定義 (Design System) ---
+ICONS = {
+    "MA_UP": "🔴",       # 月線上彎 (強支撐)
+    "MA_FLAT": "➖",     # 月線走平 (無方向)
+    "MA_DOWN": "🟢",     # 月線下彎 (強壓力)
+    "ABOVE_MA": "🌤️",    # 站上月線 (晴)
+    "BELOW_MA": "🌧️",    # 跌破月線 (雨)
+    "BULL_FULL": "🚀",   # 多頭排列 (噴出)
+    "MA_CROSS_UP": "🆗", # 黃金交叉 (保留)
+    "MA_CROSS_DOWN": "📉" # 死亡交叉 (保留)
+}
 
 def get_quote(symbol, api_key):
     """取得富果即時報價原始內容；失敗時回傳 None"""
@@ -42,11 +54,13 @@ def get_realtime_prices(stock_list):
     prices = {}
     progress_bar = st.progress(0)
     total = len(stock_list)
+    
     for i, symbol in enumerate(stock_list):
         price = get_price_from_fugle(symbol, api_key)
         if price is not None: prices[symbol] = price
         progress_bar.progress((i + 1) / total)
         time.sleep(0.1)
+        
     progress_bar.empty()
     return prices
 
@@ -65,7 +79,7 @@ def refresh_prices(stock_list):
     return prices
 
 def get_detailed_quote(symbol, api_key):
-    """取得詳細即時報價"""
+    """取得詳細報價 (含昨收回退)"""
     url = f"https://api.fugle.tw/marketdata/v1.0/stock/intraday/quote/{symbol}"
     headers = {"X-API-KEY": api_key}
     try:
@@ -87,6 +101,13 @@ def get_detailed_quote(symbol, api_key):
         if 'total' in data: volume = data['total'].get('tradeVolume', 0)
         elif 'trade' in data: volume = data['trade'].get('volume', 0)
         
+        # Fallback
+        if float(last_price) == 0:
+            previous_close = data.get('previousClose', 0)
+            if previous_close and float(previous_close) > 0:
+                last_price = previous_close
+                change_percent = 0.0
+        
         return {
             "price": float(last_price),
             "change_pct": float(change_percent),
@@ -96,6 +117,7 @@ def get_detailed_quote(symbol, api_key):
     except: return None
 
 def get_batch_detailed_quotes(stock_list):
+    """批次取得詳細報價"""
     if "fugle_api_key" not in st.secrets: return {}
     api_key = st.secrets["fugle_api_key"]
     results = {}
@@ -105,11 +127,9 @@ def get_batch_detailed_quotes(stock_list):
         time.sleep(0.1)
     return results
 
-# --- [修改] 技術分析 (回傳 debug_info) ---
 def get_technical_analysis(symbol, api_key):
     """
-    抓取歷史資料並計算技術指標
-    修正：排除今日盤中資料計算均量
+    抓取歷史資料並計算技術指標 (含視覺優化邏輯)
     """
     to_date = datetime.now().strftime('%Y-%m-%d')
     from_date = (datetime.now() - timedelta(days=120)).strftime('%Y-%m-%d')
@@ -128,39 +148,62 @@ def get_technical_analysis(symbol, api_key):
         df['date'] = pd.to_datetime(df['date'])
         df = df.sort_values('date')
         
-        # --- 準備 Debug 資訊 ---
+        # Debug info
         last_3_rows = df.tail(3)[['date', 'close', 'volume']].copy()
         last_3_rows['date'] = last_3_rows['date'].dt.strftime('%Y-%m-%d')
         debug_info = last_3_rows.to_dict('records') 
-        # ---------------------
 
-        # 1. 排除今日資料
+        # 排除今日
         today_str = datetime.now().strftime('%Y-%m-%d')
         last_date_str = df.iloc[-1]['date'].strftime('%Y-%m-%d')
         
         df_calc = df.copy()
         if last_date_str == today_str:
-            df_calc = df.iloc[:-1] # 排除最後一筆
+            df_calc = df.iloc[:-1] 
         
-        # 2. 計算技術指標
+        # 計算指標
         df_calc['MA5'] = df_calc['close'].rolling(window=5).mean()
         df_calc['MA10'] = df_calc['close'].rolling(window=10).mean()
         df_calc['MA20'] = df_calc['close'].rolling(window=20).mean()
         df_calc['MA60'] = df_calc['close'].rolling(window=60).mean()
         df_calc['Vol10'] = df_calc['volume'].rolling(window=10).mean()
         
-        if len(df_calc) < 1: return {'Signal': '資料不足', 'MA20': 0, 'Vol10': 0, 'debug_info': debug_info}
+        if len(df_calc) < 2: return {'Signal': '資料不足', 'MA20': 0, 'Vol10': 0, 'debug_info': debug_info}
 
+        # 取值
         last = df_calc.iloc[-1]
+        prev = df_calc.iloc[-2]
+        
         price = last['close']
         ma5, ma10, ma20, ma60 = last['MA5'], last['MA10'], last['MA20'], last['MA60']
         vol10 = last['Vol10']
         
         signals = []
+        
+        # A. 判斷月線趨勢 (斜率計算)
+        if pd.notna(ma20) and pd.notna(prev['MA20']):
+            prev_ma20 = prev['MA20']
+            # 計算變化率 %
+            pct_change = (ma20 - prev_ma20) / prev_ma20 * 100
+            
+            # 設定 0.05% 為走平的容忍範圍
+            FLAT_THRESHOLD = 0.05
+            
+            if pct_change > FLAT_THRESHOLD:
+                signals.append(f"{ICONS['MA_UP']}上彎")
+            elif pct_change < -FLAT_THRESHOLD:
+                signals.append(f"{ICONS['MA_DOWN']}下彎")
+            else:
+                signals.append(f"{ICONS['MA_FLAT']}走平")
+
+        # B. 判斷站上/跌破月線 (狀態)
         if pd.notna(ma20):
-            if price < ma20: signals.append("📉破月線") 
-            elif price > ma20: signals.append("🆗站上月線")
-        if pd.notna(ma5) and ma5 > ma10 > ma20 > ma60: signals.append("🔥多頭排列")
+            if price > ma20: signals.append(f"{ICONS['ABOVE_MA']}站上") 
+            elif price < ma20: signals.append(f"{ICONS['BELOW_MA']}破線")
+
+        # C. 判斷多頭排列 (動能)
+        if pd.notna(ma5) and ma5 > ma10 > ma20 > ma60: 
+            signals.append(f"{ICONS['BULL_FULL']}多排")
         
         bias = 0
         if pd.notna(ma20) and ma20 > 0:
@@ -170,13 +213,14 @@ def get_technical_analysis(symbol, api_key):
             'MA20': round(ma20, 2) if pd.notna(ma20) else 0,
             'Vol10': int(vol10) if pd.notna(vol10) else 0,
             'Bias': round(bias, 2),
-            'Signal': " ".join(signals) if signals else "盤整",
+            'Signal': " ".join(signals) if signals else "-",
             'debug_info': debug_info
         }
     except Exception as e:
         return {'Signal': 'Error', 'MA20': 0, 'Vol10': 0, 'debug_info': str(e)}
 
 def get_batch_technical_analysis(stock_list):
+    """批次更新"""
     if "fugle_api_key" not in st.secrets: return {}
     api_key = st.secrets["fugle_api_key"]
     results = {}

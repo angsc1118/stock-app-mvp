@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / 'tests'))
 import database
 import market_data
 import snapshot
-from test_logic import txns
+from test_accounts import txns
 
 
 class FakeSheet:

@@ -1,6 +1,13 @@
-streamlit
-pandas
-gspread
-google-auth
-requests
-plotly
+streamlit==1.59.1
+pandas==3.0.3
+gspread==6.2.1
+google-auth==2.55.2
+google-auth-oauthlib==1.4.0
+requests==2.34.2
+plotly==6.9.0
+yfinance==1.5.1
+mplfinance==0.12.10b0
+# 以下為間接相依套件，不固定的話重新部署會裝到不相容的新版：
+# mplfinance 需要 six；starlette 過新時 K 線圖片無法顯示
+six==1.17.0
+starlette==1.3.1

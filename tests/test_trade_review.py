@@ -5,6 +5,7 @@ from pathlib import Path
 import gspread
 import pandas as pd
 import pytest
+import yfinance as yf
 from streamlit.testing.v1 import AppTest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,6 +56,7 @@ def book(monkeypatch):
     fake = FakeBook([txn("OLD-1", "2025-01-02", "買進", 1000, 100.0, note="舊備註"),
                      txn("OLD-2", "2025-02-03", "賣出", 500, 90.0)])
     monkeypatch.setattr(database, "get_worksheet", lambda name: fake.sheets.get(name))
+    monkeypatch.setattr(yf, "download", lambda *a, **k: pd.DataFrame())  # 不連線抓 K 線
     database.st.cache_data.clear()
     return fake
 
@@ -63,6 +65,9 @@ def page(name):
     at = AppTest.from_file(str(ROOT / "pages" / name), default_timeout=30).run()
     assert not at.exception
     return at
+
+
+def review_table(at): return next(d.value for d in at.dataframe if "判定" in d.value.columns)
 
 
 def by_label(items, label): return next(i for i in items if i.label == label)
@@ -100,14 +105,15 @@ def test_profit_matches_realized_report():
 
 
 def test_old_trades_work_without_journal_sheet(book):
-    at = page("3_Trade_Review.py")
-    assert at.dataframe[0].value["判定"].tolist() == [journal.NO_PLAN]
+    at = page("4_🔎_交易回顧.py")
+    assert review_table(at)["判定"].tolist() == [journal.NO_PLAN]
     assert "交易檢討" not in book.sheets, "只看不該建立工作表"
-    page("1_Account_Management.py")
+    page("1_📝_帳務管理.py")
 
 
 def submit(at, action, price, **fields):
-    at.selectbox(key="txn_action").set_value(action).run()
+    next(r for r in at.radio if "操作模式" in r.label).set_value("📝 新增交易").run()
+    at.selectbox(key="_ui_action_stock").set_value(action).run()
     at.text_input(key="txn_stock_id").set_value("2454")
     at.text_input(key="txn_stock_name").set_value("聯發科")
     at.number_input(key="txn_qty").set_value(1000)
@@ -120,9 +126,9 @@ def submit(at, action, price, **fields):
 
 
 def test_enter_buy_and_sell_then_review(book):
-    at = page("1_Account_Management.py")
+    at = page("1_📝_帳務管理.py")
     submit(at, "買進", 100.0, txn_entry_reason="技術突破", txn_stop=95.0, txn_target=120.0)
-    assert at.session_state["form_msg"]["type"] == "success"
+    assert not at.error
     assert at.session_state["txn_stop"] == 0.0
     submit(at, "賣出", 85.0, txn_exit_reason="到價停損", txn_followed="沒照計畫")
 
@@ -132,31 +138,31 @@ def test_enter_buy_and_sell_then_review(book):
     saved = book.sheets["交易檢討"].rows
     assert saved[0] == journal.JOURNAL_COLUMNS and [r[0] for r in saved[1:]] == [rows[-2][0], rows[-1][0]]
 
-    top = page("3_Trade_Review.py").dataframe[0].value.iloc[0]
+    top = review_table(page("4_🔎_交易回顧.py")).iloc[0]
     assert (top["判定"], top["差額"], top["是否照計畫"], top["進場理由"]) == (journal.STOP_LATE, 10000, "沒照計畫", "技術突破")
 
 
 def test_wrong_stop_price_is_rejected(book):
-    at = submit(page("1_Account_Management.py"), "買進", 100.0, txn_stop=105.0)
-    assert at.session_state["form_msg"]["type"] == "error"
+    at = submit(page("1_📝_帳務管理.py"), "買進", 100.0, txn_stop=105.0)
+    assert any("停損價" in e.value for e in at.error)
     assert len(book.sheets["交易紀錄"].rows) == 3
 
 
 def test_journal_failure_does_not_invite_resubmit(book, monkeypatch):
     def fail(entry): raise RuntimeError("網路中斷")
     monkeypatch.setattr(database, "save_journal", fail)
-    at = submit(page("1_Account_Management.py"), "買進", 100.0, txn_stop=95.0)
+    at = submit(page("1_📝_帳務管理.py"), "買進", 100.0, txn_stop=95.0)
     assert len(book.sheets["交易紀錄"].rows) == 4
-    assert at.session_state["form_msg"]["type"] == "success"
+    assert not at.error
     assert any("請勿重複提交" in w.value for w in at.warning)
 
 
 def test_fill_old_trade_later(book):
-    at = page("3_Trade_Review.py")
+    at = page("4_🔎_交易回顧.py")
     by_label(at.selectbox, "選擇交易").set_value("OLD-1").run()
     by_label(at.number_input, "預計停損價（0 為不設定）").set_value(95.0)
     by_label(at.button, "💾 儲存").click().run()
     assert not at.exception
-    row = at.dataframe[0].value.iloc[0]
+    row = review_table(at).iloc[0]
     assert (row["判定"], row["差額"], row["計畫來源"]) == (journal.STOP_LATE, 2500, journal.SOURCE_LATER)
     assert len(book.sheets["交易紀錄"].rows) == 3
