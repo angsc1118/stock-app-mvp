@@ -2,6 +2,7 @@
 # 檔案名稱: pages/2_Realtime_Monitoring.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 小於 1% 的漲跌幅不再放大 100 倍；抓不到報價時顯示 -
 # 2025-11-24 17:00:00: [Debug] 新增詳細的量比計算參數除錯表 (檢查現量、倍數、均量)
 # 2025-11-24 14:50:00: [Fix] 修正量比顯示問題；優化 Vol10 與量比的格式化邏輯
 # ==============================================================================
@@ -189,10 +190,10 @@ def render_monitor_table(selected_group, inventory_list, df_watch, df_mp):
         if bias > 20: status_icon += "⚠️"
         
         # 格式化處理
-        price_str = f"{price:,.2f}"
+        price_str = f"{price:,.2f}" if price > 0 else "-"
         
-        # 漲跌幅
-        chg_str = f"{chg*100:.2f}%" if abs(chg) < 1 else f"{chg:.2f}%"
+        # 漲跌幅 (富果 changePercent 本身就是百分比數值，0.35 即 0.35%)
+        chg_str = f"{chg:.2f}%" if price > 0 else "-"
 
         # 成交量
         vol_str = f"{vol:,}"
