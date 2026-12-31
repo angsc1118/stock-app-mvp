@@ -1,0 +1,50 @@
+name: 每日資產快照
+
+on:
+  schedule:
+    # UTC 時間；台灣時間週一至週五 14:47，17:17 與 20:37 為備援 (已有紀錄就不重複寫入)
+    - cron: '47 6 * * 1-5'
+    - cron: '17 9 * * 1-5'
+    - cron: '37 12 * * 1-5'
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-snapshot
+
+jobs:
+  snapshot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+        with:
+          python-version: '3.13'
+      - run: pip install -q -r requirements.txt
+      - name: 記錄資產
+        env:
+          STREAMLIT_SECRETS: ${{ secrets.STREAMLIT_SECRETS }}
+        run: |
+          mkdir -p .streamlit
+          (umask 077; printf '%s' "$STREAMLIT_SECRETS" > .streamlit/secrets.toml)
+          unset STREAMLIT_SECRETS
+          python snapshot.py
+
+  # 公開儲存庫 60 天沒有活動時，GitHub 會停用排程；重新啟用自己以避免停擺
+  keep-enabled:
+    if: github.event_name == 'schedule'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    continue-on-error: true
+    permissions:
+      actions: write
+    steps:
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/daily-snapshot.yml/enable"

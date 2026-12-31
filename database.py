@@ -162,6 +162,12 @@ def load_asset_history():
         return pd.DataFrame(data)
     except: return pd.DataFrame()
 
+def load_asset_history_dates():
+    """已記錄的日期。讀取失敗會拋出例外，不可當成沒有紀錄。"""
+    ws = get_worksheet(HISTORY_SHEET_NAME)
+    if not ws: raise Exception(f"找不到工作表: {HISTORY_SHEET_NAME}")
+    return ws.col_values(1)[1:]
+
 # --- 寫入資產歷史紀錄 ---
 def save_asset_history(date_str, total_assets, total_cash, total_stock):
     ws = get_worksheet(HISTORY_SHEET_NAME)
