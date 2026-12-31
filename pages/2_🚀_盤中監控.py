@@ -2,6 +2,7 @@
 # 檔案名稱: pages/2_🚀_盤中監控.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 抓不到報價時顯示 -，不再顯示 0
 # 2025-12-10 12:50:00: [UI] 側邊欄優化(階段一)：圖示說明收入 Expander，標題層級調整
 # 2025-12-04 16:30:00: [UI] 導入視覺優化方案：更新量能(⚡)與警示(🔔/💔)圖示
 # ==============================================================================
@@ -273,8 +274,8 @@ def render_monitor_table(selected_group, inventory_list, df_watch, df_mp):
         if stock_alerts:
             alerts_data.append({"symbol": symbol, "name": name, "msgs": stock_alerts})
         
-        price_str = f"{price:,.2f}"
-        chg_str = f"{chg:.2f}%"
+        price_str = f"{price:,.2f}" if price > 0 else "-"
+        chg_str = f"{chg:.2f}%" if price > 0 else "-"
         vol_str = f"{vol:,}"
         est_vol_str = f"{est_vol:,}"
         

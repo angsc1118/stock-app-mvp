@@ -260,18 +260,11 @@ class TestCalculateUnrealizedPnl:
         expected_pnl = market_value - 500000 - (comm + tax)
         assert row["未實現損益"] == expected_pnl
 
-    def test_known_issue_missing_price_fillna_zero(self):
-        """
-        【已知疑點】查無報價時 fillna(0)：市值歸零、未實現損益 = -總成本、報酬率 = -100%。
-        會造成 KPI 與停損警示誤判。鎖住現況行為。
-        """
-        df_fifo = self._fifo_df()
-        result = logic.calculate_unrealized_pnl(df_fifo, {})  # 查無 2330 報價
-        row = result.iloc[0]
-        assert row["目前市價"] == 0
-        assert row["股票市值"] == 0
-        assert row["未實現損益"] == -500000
-        assert row["報酬率 (%)"] == -100.0
+    def test_missing_price_is_unknown_not_total_loss(self):
+        """查無報價時市值與損益為空值，不可當成 0 元 (原已知疑點，2026-12-31 修正)"""
+        row = logic.calculate_unrealized_pnl(self._fifo_df(), {}).iloc[0]
+        for col in ["目前市價", "股票市值", "未實現損益", "報酬率 (%)"]:
+            assert pd.isna(row[col])
 
     def test_etf_sell_fee_uses_lower_tax_rate(self):
         df_fifo = pd.DataFrame([
@@ -295,17 +288,11 @@ class TestCalculateUnrealizedPnl:
         expected_ratio = (1000 * 600 / total_mv) * 100
         assert abs(row_2330["佔總資產比例 (%)"] - expected_ratio) < 1e-9
 
-    def test_known_issue_inplace_mutation(self):
-        """
-        【已知疑點】calculate_unrealized_pnl 就地修改傳入的 df_fifo（未 copy）。
-        鎖住現況行為，作為未來重構時的迴歸基準。
-        """
+    def test_input_is_not_mutated(self):
+        """不可改動傳入的 df_fifo (原已知疑點，2026-12-31 修正)"""
         df_fifo = self._fifo_df()
-        original_ref = df_fifo
         logic.calculate_unrealized_pnl(df_fifo, {"2330": 600})
-        # 因為函式內是就地修改，呼叫端傳入的物件也會被加上新欄位
-        assert "未實現損益" in original_ref.columns
-        assert "股票市值" in original_ref.columns
+        assert "未實現損益" not in df_fifo.columns
 
 
 # ==============================================================================

@@ -2,6 +2,7 @@
 # 檔案名稱: pages/4_🔎_交易回顧.py
 # 
 # 修改歷程:
+# 2026-12-31: [Feat] 新增「計畫 vs 實際」與「補登理由與計畫」分頁
 # 2025-12-10 12:50:00: [UI] 側邊欄優化(階段一)：圖例說明移至 Sidebar Expander
 # 2025-12-09 13:45:00: [UI] 分離配色：K線維持標準紅綠，僅交易量套用淺色系
 # ==============================================================================
@@ -13,6 +14,8 @@ import mplfinance as mpf
 from datetime import datetime, timedelta
 import logic
 import database
+import journal
+import trade_review
 import utils
 
 st.set_page_config(page_title="交易回顧", layout="wide", page_icon="🔎")
@@ -127,7 +130,7 @@ if df_raw.empty:
 utils.render_sidebar_status()
 with st.sidebar:
     # [UI] 降級標題
-    st.subheader("🔍 回顧設定")
+    st.subheader("🔍 K 線回顧設定")
     
     # A. 股票選單
     df_realized = logic.calculate_realized_report(df_raw)
@@ -184,61 +187,85 @@ with st.sidebar:
 # 4. 主畫面
 # ==============================================================================
 
-if selected_stock_id:
-    # 1. 抓取資料策略
-    view_end_date = last_tx_date + timedelta(days=10)
-    view_start_date = last_tx_date - timedelta(days=days_lookback)
-    fetch_start_date = view_start_date - timedelta(days=300) 
-    if (datetime.now() - fetch_start_date).days > 3000:
-        fetch_start_date = datetime.now() - timedelta(days=3000)
+try:
+    df_journal, journal_error = database.load_journal(), None
+except Exception as e:
+    df_journal, journal_error = None, e
 
-    # 2. 執行抓取
-    with st.spinner(f"正在分析 {selected_stock_id} 歷史走勢..."):
-        df_full, ticker_name = get_yahoo_data(selected_stock_id, fetch_start_date, view_end_date)
+tab_chart, tab_review, tab_fill = st.tabs(["📈 K 線回顧", "📊 計畫 vs 實際", "✏️ 補登理由與計畫"])
 
-    if df_full is None or df_full.empty:
-        st.error("無法取得 K 線資料。")
-    else:
-        # 3. 計算均線
-        df_full = calculate_mas(df_full)
-        
-        # 4. 資料切片
-        slice_start_str = view_start_date.strftime('%Y-%m-%d')
-        slice_end_str = view_end_date.strftime('%Y-%m-%d')
-        df_view = df_full.loc[slice_start_str:slice_end_str]
-        
-        if df_view.empty:
-            st.warning("選定的區間內無 K 線資料。")
+for tab, render in ((tab_review, trade_review.render_review), (tab_fill, trade_review.render_fill)):
+    with tab:
+        # 讀不到檢討紀錄時不可當成「沒有計畫」繼續算，否則判定會是錯的
+        if journal_error: st.error(f"讀取檢討紀錄失敗，請稍後重新整理：{journal_error}")
+        else: render(df_raw, df_journal)
+
+with tab_chart:
+    if selected_stock_id:
+        # 1. 抓取資料策略
+        view_end_date = last_tx_date + timedelta(days=10)
+        view_start_date = last_tx_date - timedelta(days=days_lookback)
+        fetch_start_date = view_start_date - timedelta(days=300) 
+        if (datetime.now() - fetch_start_date).days > 3000:
+            fetch_start_date = datetime.now() - timedelta(days=3000)
+
+        # 2. 執行抓取
+        with st.spinner(f"正在分析 {selected_stock_id} 歷史走勢..."):
+            df_full, ticker_name = get_yahoo_data(selected_stock_id, fetch_start_date, view_end_date)
+
+        if df_full is None or df_full.empty:
+            st.error("無法取得 K 線資料。")
         else:
-            # 5. 繪圖
-            try:
-                target_txns = df_raw[df_raw['股票代號'].astype(str) == str(selected_stock_id)]
-                target_txns['交易日期'] = pd.to_datetime(target_txns['交易日期'])
+            # 3. 計算均線
+            df_full = calculate_mas(df_full)
+        
+            # 4. 資料切片
+            slice_start_str = view_start_date.strftime('%Y-%m-%d')
+            slice_end_str = view_end_date.strftime('%Y-%m-%d')
+            df_view = df_full.loc[slice_start_str:slice_end_str]
+        
+            if df_view.empty:
+                st.warning("選定的區間內無 K 線資料。")
+            else:
+                # 5. 繪圖
+                try:
+                    target_txns = df_raw[df_raw['股票代號'].astype(str) == str(selected_stock_id)]
+                    target_txns['交易日期'] = pd.to_datetime(target_txns['交易日期'])
                 
-                fig = create_trade_chart(df_view, target_txns, f"{ticker_name}")
-                st.pyplot(fig)
-                # [UI] 移除了主畫面的圖例說明 (因為已經移到 Sidebar)
+                    fig = create_trade_chart(df_view, target_txns, f"{ticker_name}")
+                    st.pyplot(fig)
+                    # [UI] 移除了主畫面的圖例說明 (因為已經移到 Sidebar)
                 
-            except Exception as e:
-                st.error(f"繪圖錯誤: {e}")
+                except Exception as e:
+                    st.error(f"繪圖錯誤: {e}")
 
-    # 6. 交易明細表
-    st.divider()
-    st.subheader(f"📝 {selected_stock_id} 交易紀錄")
-    display_df = stock_txns.sort_values('交易日期', ascending=False).copy()
-    display_df['交易日期'] = display_df['交易日期'].dt.date
+        # 6. 交易明細表
+        st.divider()
+        st.subheader(f"📝 {selected_stock_id} 交易紀錄")
+        display_df = stock_txns.sort_values('交易日期', ascending=False).copy()
+        display_df['交易日期'] = display_df['交易日期'].dt.date
+
+        # 附上買賣理由與計畫價
+        entries = journal.latest_entries(df_journal)
+        plans = [entries.get(str(t).strip(), {}) for t in display_df['交易ID']]
+        display_df['理由'] = [p.get('理由', '') for p in plans]
+        for col in ['預計停損價', '目標價']:
+            display_df[col] = [logic._safe_float(p.get(col)) or None for p in plans]
+            display_df[col] = display_df[col].astype(float)
     
-    st.dataframe(
-        display_df[['交易日期', '交易類別', '股數', '單價', '淨收付金額', '備註']],
-        column_config={
-            "交易日期": st.column_config.DateColumn("日期", format="YYYY-MM-DD"),
-            "股數": st.column_config.NumberColumn("股數", format="%d"),
-            "單價": st.column_config.NumberColumn("單價", format="%.2f"),
-            "淨收付金額": st.column_config.NumberColumn("淨收付", format="$%d"),
-        },
-        use_container_width=True,
-        hide_index=True
-    )
+        st.dataframe(
+            display_df[['交易日期', '交易類別', '股數', '單價', '淨收付金額', '理由', '預計停損價', '目標價', '備註']],
+            column_config={
+                "交易日期": st.column_config.DateColumn("日期", format="YYYY-MM-DD"),
+                "股數": st.column_config.NumberColumn("股數", format="%d"),
+                "單價": st.column_config.NumberColumn("單價", format="%.2f"),
+                "預計停損價": st.column_config.NumberColumn(format="%.2f"),
+                "目標價": st.column_config.NumberColumn(format="%.2f"),
+                "淨收付金額": st.column_config.NumberColumn("淨收付", format="$%d"),
+            },
+            use_container_width=True,
+            hide_index=True
+        )
 
-else:
-    st.info("請從左側選擇一檔股票進行回顧。")
+    else:
+        st.info("請從左側選擇一檔股票進行回顧。")

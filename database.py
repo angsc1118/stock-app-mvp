@@ -2,6 +2,7 @@
 # 檔案名稱: database.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 讀取時保留股票代號的前導零 (0050 不再變成 50)；新增「交易檢討」工作表
 # 2026-07-13 08:00:00: [Fix] load_data() 擴大修正範圍：一次將 6 個數值欄位 (股數/單價/手續費/交易稅/其他費用/淨收付金額) 強制轉為數字型別，
 #                       避免入金/出金/還款/股息等交易類別留空的欄位個別觸發 ArrowInvalid，取代先前只修 股票代號 單一欄位的做法
 # 2026-07-13 06:00:00: [Fix] load_data() 強制將「股票代號」欄位轉為字串型別，修正入金/出金/還款列因股票代號為空值，導致新版 pyarrow 型別推斷失敗 (ArrowInvalid) 造成 Streamlit 進程崩潰的問題
@@ -12,8 +13,11 @@
 import streamlit as st
 import pandas as pd
 import gspread
+from datetime import datetime, timedelta, timezone
 from google.oauth2.service_account import Credentials
+from gspread.utils import numericise
 import logic
+import journal
 
 # --- 常數設定 ---
 SHEET_NAME = '交易紀錄'
@@ -23,6 +27,7 @@ HISTORY_SHEET_NAME = '資產歷史紀錄'
 WATCHLIST_SHEET_NAME = '自選股清單'
 MP_TABLE_SHEET_NAME = 'mp_table'
 GOALS_SHEET_NAME = '目標設定' # [New] 新增目標設定表
+JOURNAL_SHEET_NAME = '交易檢討'
 
 # --- 連線核心 ---
 @st.cache_resource
@@ -48,13 +53,23 @@ def get_worksheet(sheet_name):
         print(f"無法開啟工作表 '{sheet_name}': {e}")
         return None
 
+def _read_records(ws, id_cols=('股票代號',)):
+    """
+    同 ws.get_all_records()，但股票代號欄位保留為文字。
+    gspread 預設會把 "0050" 轉成數字 50，導致前導零遺失。
+    """
+    return [
+        {k: logic.normalize_stock_id(v) if str(k).strip() in id_cols else numericise(v) for k, v in row.items()}
+        for row in ws.get_all_records(numericise_ignore=['all'])
+    ]
+
 # --- 讀取股票代碼表 ---
 @st.cache_data(ttl=3600)
 def get_stock_info_map():
     ws = get_worksheet(INDEX_SHEET_NAME)
     if not ws: return {}
     try:
-        data = ws.get_all_records()
+        data = _read_records(ws, id_cols=('symbol', 'Symbol'))
         stock_map = {}
         for row in data:
             symbol = str(row.get('symbol', row.get('Symbol', ''))).strip()
@@ -86,14 +101,12 @@ def load_data():
     ws = get_worksheet(SHEET_NAME)
     if not ws: return pd.DataFrame()
     try:
-        data = ws.get_all_records()
+        data = _read_records(ws)
         df = pd.DataFrame(data)
 
         if '股票代號' in df.columns:
-            # 入金/出金/還款列本來就沒有股票代號 (空值)，與其他列的數字型代號混在同一欄。
-            # 若不強制轉字串，pandas/pyarrow 會誤判整欄型別為 int64，遇到空值就丟例外 (ArrowInvalid)。
-            df['股票代號'] = df['股票代號'].astype(str).str.strip()
-            df.loc[df['股票代號'].isin(['nan', 'None']), '股票代號'] = ''
+            # 統一為文字：入金/出金/還款列沒有代號，混入空值會讓 pyarrow 型別推斷失敗 (ArrowInvalid)
+            df['股票代號'] = df['股票代號'].map(logic.normalize_stock_id)
 
         # 數值欄位：入金/出金/還款/股息等交易類別會讓部分欄位留空，跟其他列的數字混在同一欄，
         # 同樣會觸發 ArrowInvalid (股票代號 只是第一個被撞見的欄位，其他數值欄位體質相同)。
@@ -128,6 +141,7 @@ def save_transaction(date_val, stock_id, stock_name, action, qty, price, account
     formatted_row = [str(item) if item is not None else "" for item in row_data]
     ws.update(range_name=f"A{next_row}", values=[formatted_row])
     st.cache_data.clear()
+    return txn_id
 
 # --- 讀取資產歷史紀錄 ---
 def load_asset_history():
@@ -137,6 +151,12 @@ def load_asset_history():
         data = ws.get_all_records()
         return pd.DataFrame(data)
     except: return pd.DataFrame()
+
+def load_asset_history_dates():
+    """已記錄的日期。讀取失敗會拋出例外，不可當成沒有紀錄。"""
+    ws = get_worksheet(HISTORY_SHEET_NAME)
+    if not ws: raise Exception(f"找不到工作表: {HISTORY_SHEET_NAME}")
+    return ws.col_values(1)[1:]
 
 # --- 寫入資產歷史紀錄 ---
 def save_asset_history(date_str, total_assets, total_cash, total_stock):
@@ -162,7 +182,7 @@ def load_watchlist():
     ws = get_worksheet(WATCHLIST_SHEET_NAME)
     if not ws: return pd.DataFrame()
     try:
-        data = ws.get_all_records()
+        data = _read_records(ws)
         df = pd.DataFrame(data)
         required_cols = ['群組', '股票代號', '股票名稱', '警示價_高', '警示價_低', '備註']
         for col in required_cols:
@@ -229,3 +249,36 @@ def load_goals():
     except Exception as e:
         print(f"Warning: 讀取目標設定失敗: {e}")
         return pd.DataFrame()
+
+# --- 交易檢討 (買賣理由與計畫價，獨立工作表，以交易ID對應交易紀錄) ---
+def now_tw():
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+def _get_journal_worksheet(create=False):
+    """取得「交易檢討」工作表；尚未建立時回傳 None，create=True 則自動建立。"""
+    ws_txn = get_worksheet(SHEET_NAME)
+    if not ws_txn: raise Exception(f"找不到工作表: {SHEET_NAME}")
+    book = ws_txn.spreadsheet
+    try:
+        return book.worksheet(JOURNAL_SHEET_NAME)
+    except gspread.WorksheetNotFound:
+        if not create: return None
+        ws = book.add_worksheet(title=JOURNAL_SHEET_NAME, rows=1000, cols=len(journal.JOURNAL_COLUMNS))
+        ws.update(range_name="A1", values=[journal.JOURNAL_COLUMNS])
+        return ws
+
+@st.cache_data(ttl=600)
+def load_journal():
+    """讀取檢討紀錄。讀取失敗會拋出例外，不可當成沒有資料。"""
+    ws = _get_journal_worksheet()
+    rows = ws.get_all_values() if ws else []
+    if not rows: return pd.DataFrame(columns=journal.JOURNAL_COLUMNS)
+    return pd.DataFrame(rows[1:], columns=rows[0])
+
+def save_journal(entry):
+    """新增一列檢討紀錄；修改時也是新增，保留先前內容。"""
+    ws = _get_journal_worksheet(create=True)
+    next_row = len(ws.get_all_values()) + 1
+    if next_row > ws.row_count: ws.add_rows(1000)
+    ws.update(range_name=f"A{next_row}", values=[[str(entry[c]) for c in journal.JOURNAL_COLUMNS]])
+    load_journal.clear()

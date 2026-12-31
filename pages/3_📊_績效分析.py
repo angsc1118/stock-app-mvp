@@ -2,6 +2,7 @@
 # 檔案名稱: pages/3_📊_績效分析.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 損益改依證券戶分開計算，並可依證券戶篩選
 # 2025-11-27 14:00:00: [Refactor] 新增獨立頁面，從帳務管理拆分
 # ==============================================================================
 
@@ -45,13 +46,17 @@ else:
         all_years = sorted(df_realized_all['年'].unique().tolist(), reverse=True)
         year_options = ["全部"] + all_years
         
-        col_filter, _ = st.columns([2, 8])
+        col_filter, col_account, _ = st.columns([2, 3, 5])
         selected_year = col_filter.selectbox("📅 選擇檢視年度", year_options)
         
         if selected_year == "全部": 
             df_view = df_realized_all
         else: 
             df_view = df_realized_all[df_realized_all['年'] == selected_year]
+
+        account = col_account.selectbox("🏦 證券戶", ["全部"] + sorted(df_realized_all['交易帳戶'].unique()))
+        if account != "全部":
+            df_view = df_view[df_view['交易帳戶'] == account]
 
         st.divider()
 
@@ -125,7 +130,7 @@ else:
             st.subheader("📜 詳細交易清單")
             with st.expander("展開查看詳細數據", expanded=True):
                 st.dataframe(
-                    df_filtered_view[['交易日期', '股票', '交易類別', '已實現損益', '報酬率 (%)', '本金(成本)']]
+                    df_filtered_view[['交易日期', '交易帳戶', '股票', '交易類別', '已實現損益', '報酬率 (%)', '本金(成本)']]
                     .style.format({
                         "已實現損益": "{:,.0f}", 
                         "本金(成本)": "{:,.0f}", 
@@ -135,4 +140,4 @@ else:
                     use_container_width=True
                 )
         else:
-            st.info(f"{selected_year} 年度無已實現損益資料。")
+            st.info("選定的年度與證券戶沒有已實現損益資料。")

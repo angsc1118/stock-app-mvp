@@ -2,21 +2,24 @@
 # 檔案名稱: logic.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 庫存與損益改依證券戶分開做 FIFO；缺股價不再當成 0 元；保留代號前導零
 # 2025-12-11 14:00:00: [Feat] 第四階段：目標進度增加時間維度運算 (Time Pacer)
 # 2025-12-11 13:30:00: [Feat] 第三階段：支援「還款」邏輯 (視為負向現金流)
+# 2025-11-24 17:10:00: [Fix] 修正 calculate_volume_ratio 量比公式；統一單位為「張」(將 Vol10 除以 1000)
+# 2025-11-24 13:00:00: [Fix] 強化 calculate_account_balances，使用 regex 強制清除 $ 與 , 避免字串串接錯誤
+# 2025-11-24 09:45:00: [Fix] 強制同日交易排序：先買進後賣出
 # ==============================================================================
 
 import pandas as pd
 from collections import deque
 import uuid
 from datetime import datetime
-import math
 
 # --- 常數設定 ---
 COMMISSION_RATE = 0.001425
 MIN_FEE = 1
-TAX_RATE = 0.003       
-ETF_TAX_RATE = 0.001   
+TAX_RATE = 0.003       # 一般股票交易稅
+ETF_TAX_RATE = 0.001   # ETF 交易稅
 
 def calculate_fees(qty, price, action, discount=1.0, stock_id=""):
     """計算單筆交易的費用與淨收付"""
@@ -29,7 +32,7 @@ def calculate_fees(qty, price, action, discount=1.0, stock_id=""):
         commission = max(raw_commission, MIN_FEE) if gross_amount > 0 else 0
 
     if action == '賣出':
-        clean_id = str(stock_id).strip()
+        clean_id = normalize_stock_id(stock_id)
         current_tax_rate = ETF_TAX_RATE if clean_id.startswith("00") else TAX_RATE
         tax = int(gross_amount * current_tax_rate)
     
@@ -37,7 +40,6 @@ def calculate_fees(qty, price, action, discount=1.0, stock_id=""):
     total_fees = commission + tax + other_fees
     
     net_cash_flow = 0
-    
     if action in ['買進', '現金增資']:
         net_cash_flow = -(gross_amount + total_fees)
     elif action == '賣出':
@@ -62,9 +64,11 @@ def generate_txn_id():
     return f"TXN-{str(uuid.uuid4())[:8].upper()}"
 
 def _safe_float(value):
+    """輔助函式：安全轉換字串為浮點數"""
     try:
         if isinstance(value, (int, float)):
             return float(value)
+        # 使用 regex 移除非數字字元 (保留 . 和 -)
         clean_val = str(value).replace(',', '').replace('$', '').strip()
         if not clean_val:
             return 0.0
@@ -77,198 +81,247 @@ def _get_action_sort_order(action):
     elif action == '賣出': return 2
     else: return 3
 
-def calculate_fifo_report(df):
-    if df.empty: return pd.DataFrame()
+UNKNOWN_ACCOUNT = '未指定帳戶'
+EPSILON = 0.001
+
+def normalize_stock_id(value):
+    """
+    統一股票代號格式，保留 / 補回前導零。
+    在試算表直接輸入 0050、00878 會被存成數字 50、878。台股代號至少 4 碼，
+    因此 3 碼以下的純數字必定是遺失前導零的 00 開頭代號。
+    (006208 被存成 6208 時與一般 4 碼股票無法區分，不自動更動)
+    """
+    if value is None or (isinstance(value, float) and pd.isna(value)): return ""
+    if isinstance(value, float) and value.is_integer(): value = int(value)
+    sid = str(value).strip()
+    if sid.isascii() and sid.isdigit() and 0 < int(sid) and len(sid) <= 3:
+        return sid.zfill(5) if len(sid) == 3 else sid.zfill(4)
+    return sid
+
+def normalize_account(value):
+    """統一帳戶名稱；空白者歸到「未指定帳戶」"""
+    if value is None or (isinstance(value, float) and pd.isna(value)): return UNKNOWN_ACCOUNT
+    return str(value).strip() or UNKNOWN_ACCOUNT
+
+def run_fifo(df):
+    """
+    依「證券戶 + 股票」分開做先進先出配對，庫存與已實現損益共用此結果。
+
+    回傳 dict:
+      open_lots: {(帳戶, 代號): [批次, ...]} 尚未賣出的買進批次
+      sales:     每筆賣出一個 dict，matches 為其對應的買進批次，
+                 unmatched_qty 為該帳戶找不到買進紀錄的股數
+      dividends: 現金股利
+      names:     {代號: 股票名稱}
+    """
+    if df.empty: return {'open_lots': {}, 'sales': [], 'dividends': [], 'names': {}}
     df = df.copy()
     df.columns = df.columns.str.strip()
-    
-    col_date = '交易日期'
-    col_id = '股票代號'
-    col_name = '股票名稱'
-    col_action = '交易類別'
-    col_qty = '股數'
-    col_price = '單價'
-    col_fee = '手續費'
-    col_tax = '交易稅'
-    col_other = '其他費用'
+    df['交易日期'] = pd.to_datetime(df['交易日期'])
+    df['sort_order'] = df['交易類別'].apply(_get_action_sort_order)
+    df = df.sort_values(by=['交易日期', 'sort_order']).reset_index(drop=True)
 
-    df[col_date] = pd.to_datetime(df[col_date])
-    df['sort_order'] = df[col_action].apply(_get_action_sort_order)
-    df = df.sort_values(by=[col_date, 'sort_order']).reset_index(drop=True)
-    
-    portfolio = {} 
-    names_map = {}
+    open_lots, sales, dividends, names = {}, [], [], {}
 
     for _, row in df.iterrows():
-        sid = str(row.get(col_id, '')).strip()
-        action = row.get(col_action, '')
-        stock_name = str(row.get(col_name, '')).strip()
-        if action in ['入金', '出金', '還款']: continue 
-        
-        if sid and stock_name: names_map[sid] = stock_name
-        
-        qty = _safe_float(row.get(col_qty))
-        price = _safe_float(row.get(col_price))
-        fee = _safe_float(row.get(col_fee))
-        tax = _safe_float(row.get(col_tax))
-        other = _safe_float(row.get(col_other))
-        total_buy_cost = (qty * price) + fee + other
-        
-        if sid not in portfolio: portfolio[sid] = deque()
+        action = row.get('交易類別', '')
+        if action in ['入金', '出金', '還款']: continue
+        sid = normalize_stock_id(row.get('股票代號', ''))
+        name = str(row.get('股票名稱', '')).strip()
+        account = normalize_account(row.get('交易帳戶', ''))
+        if sid and name: names[sid] = name
 
-        if action in ['買進', '現金增資']:
-            unit_cost = total_buy_cost / qty if qty > 0 else 0
-            portfolio[sid].append({'qty': qty, 'unit_cost': unit_cost})
-        elif action == '股票股利':
-            portfolio[sid].append({'qty': qty, 'unit_cost': (fee+other)/qty if qty>0 else 0})
+        qty = _safe_float(row.get('股數'))
+        price = _safe_float(row.get('單價'))
+        fee = _safe_float(row.get('手續費'))
+        tax = _safe_float(row.get('交易稅'))
+        other = _safe_float(row.get('其他費用'))
+        base = {'txn_id': str(row.get('交易ID', '')).strip(), 'date': row['交易日期'],
+                'account': account, 'stock_id': sid, 'name': name, 'price': price}
+        lots = open_lots.setdefault((account, sid), deque())
+
+        if action in ['買進', '現金增資', '股票股利']:
+            if qty <= 0: continue
+            cost = fee + other + (0 if action == '股票股利' else qty * price)
+            lots.append({**base, 'action': action, 'qty': qty, 'unit_cost': cost / qty})
         elif action == '賣出':
-            sell_qty = qty
-            while sell_qty > 0 and portfolio[sid]:
-                batch = portfolio[sid].popleft()
-                if batch['qty'] > sell_qty:
-                    batch['qty'] -= sell_qty
-                    portfolio[sid].appendleft(batch)
-                    sell_qty = 0
-                else:
-                    sell_qty -= batch['qty']
-    
+            remaining = qty
+            matches = []
+            while remaining > EPSILON and lots:
+                lot = lots[0]
+                used = min(lot['qty'], remaining)
+                matches.append({**lot, 'qty': used})
+                lot['qty'] -= used
+                remaining -= used
+                if lot['qty'] <= EPSILON: lots.popleft()
+            sales.append({**base, 'qty': qty, 'net_proceeds': qty * price - fee - tax - other,
+                          'matches': matches, 'unmatched_qty': remaining if remaining > EPSILON else 0})
+        elif action == '現金股利':
+            dividends.append({**base, 'net_amount': qty * price - fee - tax - other})
+
+    return {'open_lots': {k: list(v) for k, v in open_lots.items()},
+            'sales': sales, 'dividends': dividends, 'names': names}
+
+def calculate_fifo_report(df):
+    """庫存成本 (每個證券戶、每檔股票一列)；跨帳戶合計請用 combine_accounts"""
+    result = run_fifo(df)
     report_data = []
-    EPSILON = 0.001
-    for sid, batches in portfolio.items():
-        total_shares = sum(b['qty'] for b in batches)
+    for (account, sid), lots in result['open_lots'].items():
+        total_shares = sum(lot['qty'] for lot in lots)
         if total_shares > EPSILON:
-            total_cost = sum(b['qty'] * b['unit_cost'] for b in batches)
+            total_cost = sum(lot['qty'] * lot['unit_cost'] for lot in lots)
             report_data.append({
+                '交易帳戶': account,
                 '股票代號': sid,
-                '股票名稱': names_map.get(sid, '未命名'),
+                '股票名稱': result['names'].get(sid, '未命名'),
                 '庫存股數': int(total_shares),
                 '總持有成本 (FIFO)': int(total_cost),
                 '平均成本': round(total_cost / total_shares, 2)
             })
     return pd.DataFrame(report_data)
 
-def calculate_unrealized_pnl(df_fifo, current_price_map):
-    if df_fifo.empty: return df_fifo
-    df_fifo['股票'] = df_fifo.apply(lambda row: f"{row['股票名稱']}({row['股票代號']})", axis=1)
-    df_fifo['目前市價'] = df_fifo['股票代號'].map(current_price_map).fillna(0)
-    df_fifo['股票市值'] = df_fifo.apply(lambda row: row['庫存股數'] * row['目前市價'], axis=1)
-    
-    total_market_value = df_fifo['股票市值'].sum()
-    df_fifo['佔總資產比例 (%)'] = df_fifo.apply(
-        lambda row: 0 if total_market_value == 0 else (row['股票市值'] / total_market_value) * 100, axis=1
-    )
-    
-    def get_sell_costs(row):
-        market_value = int(row['股票市值'])
-        stock_id = str(row['股票代號']).strip()
-        if market_value == 0: return 0, 0, 0 
-        current_tax_rate = ETF_TAX_RATE if stock_id.startswith("00") else TAX_RATE
-        tax = int(market_value * current_tax_rate)
-        raw_comm = int(market_value * COMMISSION_RATE)
-        comm = max(raw_comm, MIN_FEE)
-        return tax + comm, comm, tax
+def _add_ratios(df):
+    """由金額欄位計算報酬率與持股佔比；沒有股價的列維持空值"""
+    cost = df['總持有成本 (FIFO)']
+    df['報酬率 (%)'] = (df['未實現損益'] / cost.where(cost != 0) * 100).where(cost != 0, df['未實現損益'] * 0)
+    total = df['股票市值'].sum()
+    df['佔總資產比例 (%)'] = df['股票市值'] / total * 100 if total else df['股票市值'] * 0
+    return df.sort_values(by='佔總資產比例 (%)', ascending=False, na_position='last').reset_index(drop=True)
 
-    costs_df = df_fifo.apply(get_sell_costs, axis=1, result_type='expand')
-    costs_df.columns = ['total_fee', 'comm', 'tax']
-    df_fifo['未實現損益'] = df_fifo['股票市值'] - df_fifo['總持有成本 (FIFO)'] - costs_df['total_fee']
-    df_fifo['報酬率 (%)'] = df_fifo.apply(
-        lambda row: 0 if row['總持有成本 (FIFO)'] == 0 else (row['未實現損益'] / row['總持有成本 (FIFO)']) * 100, axis=1
-    )
-    df_fifo['賣出額外費用'] = costs_df.apply(lambda x: f"{int(x['total_fee'])} ({int(x['comm'])}+{int(x['tax'])})", axis=1)
-    df_fifo['配息金額'] = 0
-    df_fifo = df_fifo.sort_values(by='佔總資產比例 (%)', ascending=False).reset_index(drop=True)
-    return df_fifo
+def _format_sell_costs(df):
+    return df.apply(
+        lambda r: '-' if pd.isna(r['預估手續費'])
+        else f"{int(r['預估手續費'] + r['預估交易稅'])} ({int(r['預估手續費'])}+{int(r['預估交易稅'])})", axis=1)
+
+def calculate_unrealized_pnl(df_fifo, current_price_map):
+    """計算未實現損益。沒有有效股價的持股，市值與損益為空值 (NaN)，不會當成 0 元。"""
+    if df_fifo.empty: return df_fifo
+    df = df_fifo.copy()
+    df['股票'] = df['股票名稱'] + '(' + df['股票代號'] + ')'
+    prices = pd.to_numeric(df['股票代號'].map(current_price_map), errors='coerce').astype(float)
+    df['目前市價'] = prices.where(prices > 0)
+    df['股票市值'] = df['庫存股數'] * df['目前市價']
+
+    def get_sell_costs(row):
+        if pd.isna(row['股票市值']): return float('nan'), float('nan')
+        market_value = int(row['股票市值'])
+        tax_rate = ETF_TAX_RATE if row['股票代號'].startswith("00") else TAX_RATE
+        return max(int(market_value * COMMISSION_RATE), MIN_FEE), int(market_value * tax_rate)
+
+    costs = [get_sell_costs(row) for _, row in df.iterrows()]
+    df['預估手續費'] = [float(c[0]) for c in costs]
+    df['預估交易稅'] = [float(c[1]) for c in costs]
+    df['未實現損益'] = df['股票市值'] - df['總持有成本 (FIFO)'] - df['預估手續費'] - df['預估交易稅']
+    df['賣出額外費用'] = _format_sell_costs(df)
+    df['配息金額'] = 0
+    return _add_ratios(df)
+
+def combine_accounts(df_unrealized):
+    """把各證券戶的庫存合併成每檔股票一列；金額為各戶加總，因此合計必等於分戶之和"""
+    if df_unrealized.empty: return df_unrealized
+    money_cols = ['股票市值', '未實現損益', '預估手續費', '預估交易稅']
+    grouped = df_unrealized.groupby('股票代號', sort=False)
+    df = grouped[['庫存股數', '總持有成本 (FIFO)', '配息金額']].sum()
+    df[money_cols] = grouped[money_cols].sum(min_count=1)
+    df[['股票名稱', '股票', '目前市價']] = grouped[['股票名稱', '股票', '目前市價']].first()
+    df['平均成本'] = (df['總持有成本 (FIFO)'] / df['庫存股數']).round(2)
+    df = df.reset_index()
+    df['賣出額外費用'] = _format_sell_costs(df)
+    return _add_ratios(df)
+
+def summarize_portfolio(df_unrealized):
+    """
+    庫存總計。沒有股價的持股以「持有成本」估算市值，且不列入未實現損益；
+    missing 列出這些股票，畫面必須據此提示，也不可將估算值存入資產歷史。
+    """
+    if df_unrealized.empty:
+        return {'market_value': 0, 'cost': 0, 'pnl': 0, 'return_pct': 0, 'missing': []}
+    priced = df_unrealized['股票市值'].notna()
+    cost = df_unrealized['總持有成本 (FIFO)']
+    priced_cost = cost[priced].sum()
+    pnl = df_unrealized.loc[priced, '未實現損益'].sum() if priced.any() else None
+    return {
+        'market_value': df_unrealized['股票市值'].fillna(cost).sum(),
+        'cost': cost.sum(),
+        'pnl': pnl,
+        'return_pct': None if pnl is None else (pnl / priced_cost * 100 if priced_cost else 0),
+        'missing': df_unrealized.loc[~priced, '股票'].unique().tolist()
+    }
 
 def calculate_realized_report(df):
-    if df.empty: return pd.DataFrame()
-    df = df.copy()
-    df.columns = df.columns.str.strip()
-    col_date = '交易日期'
-    col_id = '股票代號'
-    col_name = '股票名稱'
-    col_action = '交易類別'
-    col_qty = '股數'
-    col_price = '單價'
-    col_fee = '手續費'
-    col_tax = '交易稅'
-    col_other = '其他費用'
-
-    df[col_date] = pd.to_datetime(df[col_date])
-    df['sort_order'] = df[col_action].apply(_get_action_sort_order)
-    df = df.sort_values(by=[col_date, 'sort_order']).reset_index(drop=True)
-    
-    portfolio = {} 
+    """已實現損益 (含股息)，每筆附證券戶"""
+    result = run_fifo(df)
     realized_records = []
-
-    for _, row in df.iterrows():
-        action = row.get(col_action, '')
-        if action in ['入金', '出金', '還款']: continue
-        
-        sid = str(row.get(col_id, '')).strip()
-        stock_name = str(row.get(col_name, '')).strip()
-        txn_date = row[col_date]
-        qty = _safe_float(row.get(col_qty))
-        price = _safe_float(row.get(col_price))
-        fee = _safe_float(row.get(col_fee))
-        tax = _safe_float(row.get(col_tax))
-        other = _safe_float(row.get(col_other))
-        
-        total_buy_cost_raw = (qty * price) + fee + other
-        net_sell_proceeds = (qty * price) - fee - tax - other
-        
-        if sid not in portfolio: portfolio[sid] = deque()
-        
-        if action in ['買進', '現金增資']:
-            unit_cost = total_buy_cost_raw / qty if qty > 0 else 0
-            portfolio[sid].append({'qty': qty, 'unit_cost': unit_cost})
-        elif action == '股票股利':
-            unit_cost = (fee + other) / qty if qty > 0 else 0
-            portfolio[sid].append({'qty': qty, 'unit_cost': unit_cost})
-        elif action == '賣出':
-            sell_qty = qty
-            cost_basis = 0
-            while sell_qty > 0 and portfolio[sid]:
-                batch = portfolio[sid].popleft()
-                if batch['qty'] > sell_qty:
-                    cost_basis += sell_qty * batch['unit_cost']
-                    batch['qty'] -= sell_qty
-                    portfolio[sid].appendleft(batch)
-                    sell_qty = 0
-                else:
-                    cost_basis += batch['qty'] * batch['unit_cost']
-                    sell_qty -= batch['qty']
-            realized_pnl = net_sell_proceeds - cost_basis
-            ret_percent = (realized_pnl / cost_basis * 100) if cost_basis > 0 else 0
-            realized_records.append({
-                '交易日期': txn_date, '股票代號': sid, '股票名稱': stock_name, '交易類別': '賣出',
-                '已實現損益': int(realized_pnl), '報酬率 (%)': ret_percent, '本金(成本)': int(cost_basis)
-            })
-        elif action == '現金股利':
-            realized_records.append({
-                '交易日期': txn_date, '股票代號': sid, '股票名稱': stock_name, '交易類別': '股息',
-                '已實現損益': int(net_sell_proceeds), '報酬率 (%)': 0, '本金(成本)': 0
-            })
+    for sale in result['sales']:
+        matched_qty = sum(m['qty'] for m in sale['matches'])
+        # 該帳戶完全沒有買進紀錄時成本未知，不可當成 0 成本獲利；由 find_unmatched_sales 提示
+        if matched_qty <= EPSILON: continue
+        cost_basis = sum(m['qty'] * m['unit_cost'] for m in sale['matches'])
+        proceeds = sale['net_proceeds']
+        if sale['unmatched_qty']: proceeds *= matched_qty / sale['qty']
+        realized_pnl = proceeds - cost_basis
+        realized_records.append({
+            '交易日期': sale['date'], '交易帳戶': sale['account'], '股票代號': sale['stock_id'],
+            '股票名稱': sale['name'], '交易類別': '賣出', '已實現損益': int(realized_pnl),
+            '報酬率 (%)': (realized_pnl / cost_basis * 100) if cost_basis > 0 else 0, '本金(成本)': int(cost_basis)
+        })
+    for div in result['dividends']:
+        realized_records.append({
+            '交易日期': div['date'], '交易帳戶': div['account'], '股票代號': div['stock_id'],
+            '股票名稱': div['name'], '交易類別': '股息', '已實現損益': int(div['net_amount']),
+            '報酬率 (%)': 0, '本金(成本)': 0
+        })
     df_res = pd.DataFrame(realized_records)
     if not df_res.empty:
+        df_res = df_res.sort_values('交易日期', kind='stable').reset_index(drop=True)
         df_res['年'] = df_res['交易日期'].dt.year
         df_res['月'] = df_res['交易日期'].dt.strftime('%Y-%m')
-        df_res['股票'] = df_res.apply(lambda row: f"{row['股票名稱']}({row['股票代號']})", axis=1)
+        df_res['股票'] = df_res['股票名稱'] + '(' + df_res['股票代號'] + ')'
     return df_res
 
+def find_unmatched_sales(df):
+    """列出「賣出股數超過該證券戶庫存」的交易，通常是帳戶選錯或漏記買進"""
+    return pd.DataFrame([{
+        '交易日期': s['date'].date(), '交易帳戶': s['account'], '股票': f"{s['name']}({s['stock_id']})",
+        '賣出股數': int(s['qty']), '缺少買進紀錄的股數': int(s['unmatched_qty'])
+    } for s in run_fifo(df)['sales'] if s['unmatched_qty']])
+
 def calculate_account_balances(df):
+    """統計各帳戶的現金餘額 (暴力清洗版)"""
     if df.empty: return {}
-    df.columns = df.columns.str.strip()
+    df_calc = df.copy()
+    df_calc.columns = df_calc.columns.str.strip()
     col_account = '交易帳戶'
     col_net_cash = '淨收付金額'
-    if col_account not in df.columns or col_net_cash not in df.columns: return {}
+    if col_account not in df_calc.columns or col_net_cash not in df_calc.columns: return {}
 
-    df_calc = df.copy()
+    # [關鍵修正] 使用 regex=True 一次移除 , 和 $，並強制轉字串
     df_calc[col_net_cash] = df_calc[col_net_cash].astype(str).str.replace(r'[$,]', '', regex=True)
     df_calc[col_net_cash] = pd.to_numeric(df_calc[col_net_cash], errors='coerce').fillna(0)
     
-    df_calc = df_calc[df_calc[col_account].astype(str).str.strip() != '']
-    balances = df_calc.groupby(col_account)[col_net_cash].sum().to_dict()
-    return balances
+    df_calc[col_account] = df_calc[col_account].apply(normalize_account)
+    df_calc = df_calc[df_calc[col_account] != UNKNOWN_ACCOUNT]
+    return df_calc.groupby(col_account)[col_net_cash].sum().to_dict()
+
+def calculate_account_summary(df, df_unrealized, df_realized):
+    """各證券戶的現金、持股與損益 (每戶一列)"""
+    balances = calculate_account_balances(df)
+    accounts = list(balances)
+    for part in (df_unrealized, df_realized):
+        if not part.empty: accounts += [a for a in part['交易帳戶'].unique() if a not in accounts]
+    rows = []
+    for account in accounts:
+        held = df_unrealized[df_unrealized['交易帳戶'] == account] if not df_unrealized.empty else df_unrealized
+        total = summarize_portfolio(held)
+        realized = df_realized.loc[df_realized['交易帳戶'] == account, '已實現損益'].sum() if not df_realized.empty else 0
+        cash = balances.get(account, 0)
+        rows.append({
+            '證券戶': account, '現金餘額': cash, '持股成本': total['cost'],
+            '股票市值': total['market_value'], '未實現損益': total['pnl'], '報酬率 (%)': total['return_pct'],
+            '已實現損益 (含股息)': realized, '總資產': cash + total['market_value'],
+            '缺股價檔數': len(total['missing'])
+        })
+    return pd.DataFrame(rows)
 
 def get_volume_multiplier(current_time_str, mp_df):
     if mp_df.empty: return 1.0
@@ -287,14 +340,27 @@ def get_volume_multiplier(current_time_str, mp_df):
     except: return 1.0
 
 def calculate_volume_ratio(current_vol, vol_10ma, multiplier):
+    """
+    計算量比
+    current_vol: 現量 (張)
+    vol_10ma: 10日均量 (股) -> [Fix] 需轉為張
+    multiplier: 量能倍數
+    """
     if vol_10ma is None or vol_10ma == 0: return 0, 0
+    
+    # 預估量 (張)
     est_vol = current_vol * multiplier
+    
+    # [Fix] 單位轉換：10日均量 (股) -> 10日均量 (張)
     vol_10ma_sheets = vol_10ma / 1000
-    if vol_10ma_sheets == 0: return int(est_vol), 0
+    
+    # 避免分母為 0
+    if vol_10ma_sheets == 0:
+        return int(est_vol), 0
+        
     ratio = est_vol / vol_10ma_sheets
     return int(est_vol), round(ratio, 2)
 
-# --- [Updated] 目標進度運算 (含時間維度) ---
 # --- [Updated] 目標進度運算 (含時間維度 + 獲利目標自動追蹤) ---
 def calculate_goal_progress(df_goals, df_txn):
     if df_goals.empty: return []

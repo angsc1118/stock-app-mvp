@@ -2,6 +2,7 @@
 # 檔案名稱: pages/1_📝_帳務管理.py
 # 
 # 修改歷程:
+# 2026-12-31: [Feat] 買賣可記錄理由、停損價與目標價；庫存可依證券戶檢視；缺股價時不再顯示虧損 100%
 # 2025-12-11 13:30:00: [Feat] 第三階段：交易輸入整合 (支援還款 + 目標選擇)
 # 2025-12-11 11:45:00: [Fix] 修正 Session State 修改錯誤
 # ==============================================================================
@@ -12,6 +13,7 @@ from datetime import date
 import time
 
 import database
+import journal
 import logic
 import utils
 
@@ -56,6 +58,11 @@ if "txn_stock_name" not in st.session_state: st.session_state["txn_stock_name"] 
 if "txn_qty" not in st.session_state: st.session_state["txn_qty"] = 0
 if "txn_price" not in st.session_state: st.session_state["txn_price"] = 0.0
 if "txn_notes" not in st.session_state: st.session_state["txn_notes"] = ""
+# 檢討欄位的預設值；提交成功後也用它清空
+PLAN_DEFAULTS = {"txn_entry_reason": journal.UNSET, "txn_stop": 0.0, "txn_target": 0.0,
+                 "txn_exit_reason": journal.UNSET, "txn_followed": journal.UNSET}
+for _key, _default in PLAN_DEFAULTS.items():
+    if _key not in st.session_state: st.session_state[_key] = _default
 
 # --- 呼叫全域狀態列 ---
 utils.render_sidebar_status()
@@ -63,6 +70,20 @@ utils.render_sidebar_status()
 # ==============================================================================
 # 2. 側邊欄邏輯
 # ==============================================================================
+
+def save_plan(txn_id, action):
+    """儲存買賣理由與計畫價。交易本身已寫入，因此失敗時只回傳錯誤，不讓使用者重送交易。"""
+    if action not in ['買進', '賣出']: return None
+    # 切換交易類別後，沒顯示的欄位會被 Streamlit 移出 session_state，因此要補回預設值
+    plan = {key: st.session_state.get(key, default) for key, default in PLAN_DEFAULTS.items()}
+    reason = plan["txn_entry_reason"] if action == '買進' else plan["txn_exit_reason"]
+    try:
+        entry = journal.build_entry(txn_id, action, journal.SOURCE_LIVE, database.now_tw(),
+                                    reason, plan["txn_stop"], plan["txn_target"], plan["txn_followed"])
+        if journal.has_content(entry): database.save_journal(entry)
+    except Exception as e:
+        return str(e) or type(e).__name__
+    return None
 
 def submit_callback():
     s_date = st.session_state.txn_date
@@ -94,18 +115,25 @@ def submit_callback():
     if s_action in ['買進', '賣出', '入金', '出金', '還款'] and s_price <= 0:
         error_msgs.append("❌ 「單價/金額」必須大於 0")
 
+    if s_action == '買進':
+        error_msgs += journal.validate_plan(s_price, st.session_state.get("txn_stop", 0), st.session_state.get("txn_target", 0))
+
     if error_msgs:
         st.session_state["_form_errors"] = error_msgs
     else:
         try:
-            database.save_transaction(s_date, s_id, s_name, s_action, s_qty, s_price, s_account, s_notes, s_discount)
+            txn_id = database.save_transaction(s_date, s_id, s_name, s_action, s_qty, s_price, s_account, s_notes, s_discount)
+            journal_error = save_plan(txn_id, s_action)
             
             st.session_state.txn_stock_id = ""
             st.session_state.txn_stock_name = ""
             st.session_state.txn_qty = 0
             st.session_state.txn_price = 0.0
             st.session_state.txn_notes = ""
+            for key, default in PLAN_DEFAULTS.items(): st.session_state[key] = default
             st.session_state["_form_errors"] = []
+            if journal_error:
+                st.session_state["_form_warning"] = f"⚠️ 交易已存好，請勿重複提交；但理由與計畫價沒有存到，請到「交易回顧」頁補登。({journal_error})"
             
             if is_cash_flow:
                 amount = int(s_qty * s_price)
@@ -121,6 +149,8 @@ with st.sidebar:
     if "_form_errors" in st.session_state and st.session_state["_form_errors"]:
         for err in st.session_state["_form_errors"]: st.error(err)
         st.session_state["_form_errors"] = []
+
+    if st.session_state.get("_form_warning"): st.warning(st.session_state.pop("_form_warning"))
 
     page_mode = st.radio("🛠️ 操作模式", ["🔍 瀏覽查詢", "📝 新增交易"], horizontal=True)
     st.markdown("---")
@@ -153,6 +183,15 @@ with st.sidebar:
             st.text_input("名稱", key="txn_stock_name", placeholder="自動帶入")
             st.number_input("股數", min_value=0, step=1000, key="txn_qty")
             st.number_input("單價", min_value=0.0, step=0.5, format="%.2f", key="txn_price")
+
+            if action == "買進":
+                st.selectbox("進場理由", [journal.UNSET] + journal.ENTRY_REASONS, key="txn_entry_reason")
+                c_stop, c_target = st.columns(2)
+                c_stop.number_input("預計停損價", min_value=0.0, step=0.5, format="%.2f", key="txn_stop", help="0 為不設定")
+                c_target.number_input("目標價", min_value=0.0, step=0.5, format="%.2f", key="txn_target", help="0 為不設定")
+            else:
+                st.selectbox("出場原因", [journal.UNSET] + journal.EXIT_REASONS, key="txn_exit_reason")
+                st.selectbox("是否照計畫", [journal.UNSET] + journal.PLAN_FOLLOWED, key="txn_followed")
             
         elif txn_category == "💸 資金存提":
             # [UI Update] 增加「還款」選項
@@ -243,16 +282,22 @@ def highlight_severe_loss(val):
 
 df_inventory_display = pd.DataFrame()
 df_ledger_display = df_raw.copy()
+missing_prices = []
 
 if not df_raw.empty:
     df_fifo = logic.calculate_fifo_report(df_raw)
     current_prices = st.session_state.get("realtime_prices", {})
     ta_data = st.session_state.get("ta_data", {})
-    df_unrealized = logic.calculate_unrealized_pnl(df_fifo, current_prices)
+    if not df_fifo.empty:
+        ALL_ACCOUNTS = "全部 (合計)"
+        view_account = st.selectbox("🏦 檢視證券戶 (套用於持股庫存)", [ALL_ACCOUNTS] + sorted(df_fifo['交易帳戶'].unique()))
+        if view_account != ALL_ACCOUNTS: df_fifo = df_fifo[df_fifo['交易帳戶'] == view_account]
+    df_unrealized = logic.combine_accounts(logic.calculate_unrealized_pnl(df_fifo, current_prices))
+    missing_prices = logic.summarize_portfolio(df_unrealized)['missing']
     
     if not df_unrealized.empty:
         df_unrealized['技術訊號'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('Signal', '-'))
-        df_unrealized['月線(20MA)'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('MA20', 0))
+        df_unrealized['月線(20MA)'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('MA20') or float('nan'))
         df_inventory_display = df_unrealized
 
 filter_txt = ""
@@ -278,6 +323,8 @@ tab1, tab2 = st.tabs(["📋 持股庫存 (Overview)", "📂 交易流水帳 (Dat
 
 with tab1:
     if not df_inventory_display.empty:
+        if missing_prices:
+            st.warning(f"有 {len(missing_prices)} 檔股票沒有股價，暫時無法計算市值與損益 (顯示 —)。請到首頁按「更新數據」。")
         if not filter_txt: 
             loss_threshold = -20.0
             danger_stocks = df_inventory_display[df_inventory_display['報酬率 (%)'] < loss_threshold].copy()
@@ -306,7 +353,7 @@ with tab1:
         }
         
         st_df = df_inventory_display[final_cols].style\
-            .format(format_dict)\
+            .format(format_dict, na_rep="—")\
             .map(style_tw_stock_profit_loss, subset=['未實現損益'])\
             .map(highlight_severe_loss, subset=['報酬率 (%)'])
             

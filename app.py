@@ -2,6 +2,7 @@
 # 檔案名稱: app.py
 # 
 # 修改歷程:
+# 2026-12-31: [Feat] 新增各證券戶損益與資產成長趨勢；缺股價時不再顯示虧損 100%
 # 2026-07-13 09:00:00: [Fix] Stock Allocation 圖表改用 go.Pie() 取代 px.pie()，排查「更新數據」後首次繪製圓餅圖時 Segmentation fault 的問題
 # 2026-07-13 07:30:00: [Fix] 拿掉 KPI/Charts 兩個 Fragment 的 run_every=60，此參數並未帶來實際效益 (資料只在按下更新按鈕時才會變動)，且是先前「放置 60 秒後崩潰」的觸發點
 # 2025-12-11 15:52:00: [Refactor] 方案 A 實作：將 Dashboard 拆分為 KPI(動)、Goals(靜)、Charts(動) 三區塊
@@ -107,6 +108,10 @@ def dashboard_card(title, value, delta_text, delta_color, bar_color):
     """
     st.markdown(html_code, unsafe_allow_html=True)
 
+def notice(text):
+    """深色背景上的提示文字 (st.warning 在淺色主題下會看不清楚)"""
+    st.markdown(f'<div style="color:#FFB74D; margin-bottom:12px;">⚠️ {text}</div>', unsafe_allow_html=True)
+
 def goal_progress_bar(name, current, target, percent, time_info, zen_mode):
     if percent < 30: bar_color = "linear-gradient(90deg, #FF5252, #FF8A65)" 
     elif percent < 70: bar_color = "linear-gradient(90deg, #FFB74D, #FFD54F)" 
@@ -181,14 +186,12 @@ with c_btn:
                 stock_ids = temp_fifo['股票代號'].unique().tolist()
                 with st.status("🚀 連線交易所主機中...", expanded=True) as status:
                     st.write("1. 抓取即時報價...")
-                    prices = market_data.get_realtime_prices(stock_ids)
+                    prices = market_data.refresh_prices(stock_ids)
                     st.write("2. 計算技術指標...")
                     ta_data = market_data.get_batch_technical_analysis(stock_ids)
-                    status.update(label="✅ 更新完成", state="complete", expanded=False)
-                st.session_state["realtime_prices"] = prices
+                    if prices: status.update(label="✅ 更新完成", state="complete", expanded=False)
+                    else: status.update(label="❌ 抓不到股價，請稍後再試", state="error", expanded=False)
                 st.session_state["ta_data"] = ta_data
-                tw_time = datetime.utcnow() + timedelta(hours=8)
-                st.session_state["price_update_time"] = tw_time.strftime("%Y-%m-%d %H:%M:%S")
                 st.rerun()
 
 # --- PART A: KPI 卡片 (動態) ---
@@ -199,22 +202,109 @@ def render_kpi_section(df_raw):
     total_cash = sum(acc_balances.values())
     df_fifo = logic.calculate_fifo_report(df_raw)
     current_prices = st.session_state.get("realtime_prices", {})
-    df_unrealized = logic.calculate_unrealized_pnl(df_fifo, current_prices)
-    
-    total_market_value = df_unrealized['股票市值'].sum() if not df_unrealized.empty else 0
-    total_unrealized_pnl = df_unrealized['未實現損益'].sum() if not df_unrealized.empty else 0
-    total_cost = df_unrealized['總持有成本 (FIFO)'].sum() if not df_unrealized.empty else 0
+    df_by_account = logic.calculate_unrealized_pnl(df_fifo, current_prices)
+    totals = logic.summarize_portfolio(df_by_account)
+    total_market_value = totals['market_value']
+    total_unrealized_pnl = totals['pnl']
+    total_cost = totals['cost']
     
     total_assets = total_cash + total_market_value
     cash_ratio = (total_cash / total_assets * 100) if total_assets > 0 else 0
 
+    # 股價狀態
+    stock_ids = df_fifo['股票代號'].unique().tolist() if not df_fifo.empty else []
+    missing = totals['missing']
+    failed = [s for s in st.session_state.get("price_failed", []) if s in stock_ids]
+    if missing and len(missing) == len(stock_ids):
+        notice("尚未取得股價：總資產暫以持股成本估算，未實現損益待按「更新數據」後計算。")
+    elif missing:
+        notice(f"以下股票沒有股價，市值暫以成本估算，且未計入未實現損益：{'、'.join(missing)}")
+    stale = [s for s in failed if s in current_prices]
+    if stale:
+        notice(f"以下股票本次更新失敗，沿用前次股價：{'、'.join(stale)}")
+    pnl_text = "Unrealized: 尚未更新" if total_unrealized_pnl is None else f"Unrealized: ${int(total_unrealized_pnl):+,}"
+
     k1, k2, k3 = st.columns(3)
     with k1:
-        dashboard_card("Total Net Worth", f"${int(total_assets):,}", f"Unrealized: ${int(total_unrealized_pnl):+,}", "green" if total_unrealized_pnl > 0 else "red", "#29B6F6")
+        dashboard_card("Total Net Worth", f"${int(total_assets):,}", pnl_text, "green" if (total_unrealized_pnl or 0) >= 0 else "red", "#29B6F6")
     with k2:
         dashboard_card("Liquidity / Cash", f"${int(total_cash):,}", f"{cash_ratio:.1f}% of Portfolio", "green", "#AB47BC")
     with k3:
         dashboard_card("Invested Cost", f"${int(total_cost):,}", "Total Cost Basis", "green", "#78909C")
+
+# --- 各證券戶損益與資產趨勢 ---
+def render_account_summary(df_raw):
+    """各證券戶損益與合計"""
+    st.markdown("##### 🏦 各證券戶損益")
+    df_unrealized = logic.calculate_unrealized_pnl(
+        logic.calculate_fifo_report(df_raw), st.session_state.get("realtime_prices", {}))
+    df_acc = logic.calculate_account_summary(df_raw, df_unrealized, logic.calculate_realized_report(df_raw))
+    if df_acc.empty:
+        st.info("尚無帳戶資料")
+        return
+
+    total = logic.summarize_portfolio(df_unrealized)
+    sum_cols = ['現金餘額', '持股成本', '股票市值', '已實現損益 (含股息)', '總資產']
+    total_row = {'證券戶': '合計', **df_acc[sum_cols].sum().to_dict(),
+                 '未實現損益': total['pnl'], '報酬率 (%)': total['return_pct']}
+    df_show = pd.concat([df_acc.drop(columns='缺股價檔數'), pd.DataFrame([total_row])], ignore_index=True)
+    pnl_cols = ['未實現損益', '報酬率 (%)', '已實現損益 (含股息)']
+    df_show[pnl_cols] = df_show[pnl_cols].astype(float)
+
+    formats = {c: "{:,.0f}" for c in df_show.columns if c != '證券戶'}
+    formats['報酬率 (%)'] = "{:,.2f}%"
+    st.dataframe(
+        df_show.style.format(formats, na_rep="—")
+        .map(lambda v: "color: #00A152" if v > 0 else "color: #E53935" if v < 0 else "", subset=pnl_cols),
+        use_container_width=True, hide_index=True
+    )
+
+    df_unmatched = logic.find_unmatched_sales(df_raw)
+    if not df_unmatched.empty:
+        with st.expander(f"⚠️ 有 {len(df_unmatched)} 筆賣出在該證券戶找不到足夠的買進紀錄，這些股數未計入已實現損益"):
+            st.caption("通常是交易帳戶選錯、漏記買進，或股票曾在證券戶之間轉移。請核對下列交易。")
+            st.dataframe(df_unmatched, use_container_width=True, hide_index=True)
+
+def render_asset_trend(df_raw):
+    """資產成長趨勢 (資料來自每日自動快照與手動記錄)"""
+    c_title, c_record = st.columns([4, 1])
+    c_title.markdown("##### 📈 資產成長趨勢")
+    today_tw = (datetime.utcnow() + timedelta(hours=8)).date()
+
+    if c_record.button("📝 記錄今日資產", use_container_width=True):
+        df_fifo = logic.calculate_fifo_report(df_raw)
+        stock_ids = df_fifo['股票代號'].unique().tolist() if not df_fifo.empty else []
+        totals = logic.summarize_portfolio(
+            logic.calculate_unrealized_pnl(df_fifo, st.session_state.get("realtime_prices", {})))
+        failed = [s for s in st.session_state.get("price_failed", []) if s in stock_ids]
+        # 股價不完整或不是今天抓的，存進去會讓資產歷史失真
+        if stock_ids and (totals['missing'] or failed
+                          or not str(st.session_state.get("price_update_time")).startswith(str(today_tw))):
+            notice("股價尚未在今天完整更新，未寫入紀錄。請先按「更新數據」。")
+        else:
+            cash, stock = sum(logic.calculate_account_balances(df_raw).values()), totals['market_value']
+            try:
+                database.save_asset_history(today_tw, int(cash + stock), int(cash), int(stock))
+                st.toast(f"✅ 已記錄今日資產: ${int(cash + stock):,}", icon="💾")
+            except Exception as e:
+                st.toast(f"❌ 記錄失敗: {e}", icon="⚠️")
+
+    df_history = database.load_asset_history()
+    if df_history.empty:
+        st.info("尚無歷史資產紀錄")
+        return
+    df_history['日期'] = pd.to_datetime(df_history['日期'])
+    df_history = df_history.sort_values('日期').drop_duplicates(subset=['日期'], keep='last')
+    latest = df_history['日期'].iloc[-1].date()
+    st.caption(f"最近一筆紀錄：{latest}（每個交易日收盤後自動記錄）")
+    # 連假最長約 10 天，超過 14 天代表自動記錄可能已停止
+    if (today_tw - latest).days > 14:
+        notice("資產已超過 14 天沒有自動記錄，請到 GitHub 儲存庫的 Actions 頁面查看「每日資產快照」是否停用或失敗。")
+    fig = go.Figure(go.Scatter(x=df_history['日期'], y=df_history['總資產'], mode='lines+markers',
+                               line=dict(color='#29B6F6', width=3)))
+    fig.update_layout(template="plotly_dark", height=300, margin=dict(t=10, b=10, l=10, r=10), yaxis=dict(tickformat=",.0f"),
+                      paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', font=dict(color='#E0E0E0'))
+    st.plotly_chart(fig, use_container_width=True)
 
 # --- PART B: Financial Goals (靜態, 不自動刷新) ---
 def render_goals_section(df_raw, zen_mode):
@@ -246,9 +336,9 @@ def render_charts_section(df_raw):
     total_cash = sum(acc_balances.values())
     df_fifo = logic.calculate_fifo_report(df_raw)
     current_prices = st.session_state.get("realtime_prices", {})
-    df_unrealized = logic.calculate_unrealized_pnl(df_fifo, current_prices)
-    
-    total_market_value = df_unrealized['股票市值'].sum() if not df_unrealized.empty else 0
+    df_unrealized = logic.combine_accounts(logic.calculate_unrealized_pnl(df_fifo, current_prices))
+    totals = logic.summarize_portfolio(df_unrealized)
+    total_market_value = totals['market_value']
     total_assets = total_cash + total_market_value
     cash_ratio = (total_cash / total_assets * 100) if total_assets > 0 else 0
 
@@ -258,8 +348,8 @@ def render_charts_section(df_raw):
     with c1:
         with st.container(border=True):
             st.markdown("##### Stock Allocation")
-            if not df_unrealized.empty and total_market_value > 0:
-                sorted_stocks = df_unrealized.sort_values('股票市值', ascending=False)
+            if not df_unrealized.empty and df_unrealized['股票市值'].sum() > 0:
+                sorted_stocks = df_unrealized.dropna(subset=['股票市值']).sort_values('股票市值', ascending=False)
                 fig_pie = go.Figure(data=[go.Pie(
                     labels=sorted_stocks['股票名稱'], values=sorted_stocks['股票市值'], hole=0.6,
                     textinfo='percent', textposition='inside'
@@ -267,7 +357,7 @@ def render_charts_section(df_raw):
                 fig_pie.update_layout(template="plotly_dark", showlegend=True, legend=dict(orientation="h", y=-0.2, font=dict(color="#E0E0E0")), margin=dict(t=10, b=10, l=10, r=10), height=250, paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', font=dict(color='#E0E0E0'))
                 st.plotly_chart(fig_pie, use_container_width=True)
             else:
-                st.info("尚無持股資料")
+                st.info("更新數據後顯示持股分佈" if totals['missing'] else "尚無持股資料")
                 st.write(""); st.write("")
 
     # Cash by Account
@@ -297,6 +387,7 @@ def render_charts_section(df_raw):
             if not df_unrealized.empty:
                 danger_count = len(df_unrealized[df_unrealized['報酬率 (%)'] < -20])
                 if danger_count > 0: alerts_html += f"<div class='tight-list-item'><span class='stock-name'>🔴 Stop Loss</span><span>{danger_count} stocks &lt; -20%</span></div>"
+                elif totals['missing']: alerts_html += f"<div class='tight-list-item'><span class='stock-name'>⚪ Stop Loss</span><span>{len(totals['missing'])} 檔缺股價</span></div>"
                 else: alerts_html += f"<div class='tight-list-item'><span class='stock-name'>🟢 Stop Loss</span><span>All Clear</span></div>"
             
             if not df_unrealized.empty:
@@ -344,6 +435,10 @@ else:
     render_kpi_section(df_raw)
     st.markdown("<br>", unsafe_allow_html=True)
     
+    render_account_summary(df_raw)
+    render_asset_trend(df_raw)
+    st.markdown("<br>", unsafe_allow_html=True)
+
     # 區塊 2: Goals (靜態 - 解決閃爍問題)
     render_goals_section(df_raw, zen_mode)
     st.markdown("<br>", unsafe_allow_html=True)

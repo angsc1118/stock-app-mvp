@@ -2,6 +2,7 @@
 # 檔案名稱: market_data.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 股價抓不到時回傳 None 而非 0；新增 refresh_prices，更新失敗時沿用前次股價並提示
 # 2025-12-04 16:30:00: [UI] 導入視覺優化方案：使用紅綠圓形(🔴/🟢)、天氣符號(🌤️/🌧️)與火箭(🚀)
 # 2025-12-03 14:10:00: [Feat] 新增「月線趨勢判斷」：比較末兩日 MA20
 # 2025-12-02 08:30:00: [Fix] 新增「昨收價回退機制 (Fallback)」
@@ -25,32 +26,26 @@ ICONS = {
     "MA_CROSS_DOWN": "📉" # 死亡交叉 (保留)
 }
 
-def get_price_from_fugle(symbol, api_key):
-    """取得單一價格 (含盤前昨收回退機制)"""
+def get_quote(symbol, api_key):
+    """取得富果即時報價原始內容；失敗時回傳 None"""
     url = f"https://api.fugle.tw/marketdata/v1.0/stock/intraday/quote/{symbol}"
     headers = {"X-API-KEY": api_key}
     try:
         response = requests.get(url, headers=headers, timeout=5)
-        if response.status_code != 200: return None
-        data = response.json()
-        
-        last_price = None
-        if 'total' in data and data['total'].get('price') is not None: last_price = data['total']['price']
-        elif 'quote' in data and data['quote'].get('close') is not None: last_price = data['quote']['close']
-        elif 'trade' in data and data['trade'].get('price') is not None: last_price = data['trade']['price']
-        elif data.get('price') is not None: last_price = data['price']
-        
-        if last_price is None or last_price == 0: 
-            last_price = data.get('lastPrice', 0)
-            
-        # Fallback
-        if float(last_price) == 0:
-            previous_close = data.get('previousClose', 0)
-            if previous_close and float(previous_close) > 0:
-                return float(previous_close)
-                
-        return float(last_price)
+        return response.json() if response.status_code == 200 else None
     except: return None
+
+def price_from_quote(quote):
+    """由報價取出股價；沒有有效股價時回傳 None"""
+    # closePrice 為最後成交價；當日尚無成交時用昨收。
+    # 不優先用 lastPrice，因為它包含試撮價。
+    for field in ('closePrice', 'previousClose', 'referencePrice', 'lastPrice'):
+        if quote and quote.get(field): return float(quote[field])
+    return None
+
+def get_price_from_fugle(symbol, api_key):
+    """單純取得價格"""
+    return price_from_quote(get_quote(symbol, api_key))
 
 def get_realtime_prices(stock_list):
     """批次取得價格"""
@@ -67,6 +62,20 @@ def get_realtime_prices(stock_list):
         time.sleep(0.1)
         
     progress_bar.empty()
+    return prices
+
+def refresh_prices(stock_list):
+    """
+    抓取最新股價並寫入 session。
+    抓取失敗的股票沿用前次價格，並記在 price_failed 供畫面提示。
+    """
+    prices = get_realtime_prices(stock_list)
+    st.session_state["realtime_prices"] = {**st.session_state.get("realtime_prices", {}), **prices}
+    st.session_state["price_failed"] = [s for s in stock_list if s not in prices]
+    st.session_state["price_attempt_ts"] = time.time()
+    if prices:
+        tw_time = datetime.utcnow() + timedelta(hours=8)
+        st.session_state["price_update_time"] = tw_time.strftime("%Y-%m-%d %H:%M:%S")
     return prices
 
 def get_detailed_quote(symbol, api_key):

@@ -36,6 +36,11 @@ if target_stock:
     # 篩選該股票
     df_target = df[df[col_id].astype(str).str.strip() == str(target_stock)].copy()
     
+    # 庫存依證券戶分開計算，逐戶檢查
+    df_target['交易帳戶'] = df_target['交易帳戶'].apply(logic.normalize_account)
+    target_account = st.selectbox("請選擇證券戶", df_target['交易帳戶'].unique().tolist())
+    df_target = df_target[df_target['交易帳戶'] == target_account]
+
     # [新增] 檢查同日多筆交易
     date_counts = df_target.groupby(col_date)[col_action].nunique()
     multi_action_dates = date_counts[date_counts > 1].index.tolist()
