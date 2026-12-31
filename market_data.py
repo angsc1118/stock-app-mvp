@@ -14,20 +14,26 @@ import time
 import pandas as pd
 from datetime import datetime, timedelta
 
-def get_price_from_fugle(symbol, api_key):
-    """單純取得價格"""
+def get_quote(symbol, api_key):
+    """取得富果即時報價原始內容；失敗時回傳 None"""
     url = f"https://api.fugle.tw/marketdata/v1.0/stock/intraday/quote/{symbol}"
     headers = {"X-API-KEY": api_key}
     try:
         response = requests.get(url, headers=headers, timeout=5)
-        if response.status_code != 200: return None
-        data = response.json()
-        # closePrice 為最後成交價；當日尚無成交時用昨收。
-        # 不優先用 lastPrice，因為它包含試撮價。
-        for field in ('closePrice', 'previousClose', 'referencePrice', 'lastPrice'):
-            if data.get(field): return float(data[field])
-        return None
+        return response.json() if response.status_code == 200 else None
     except: return None
+
+def price_from_quote(quote):
+    """由報價取出股價；沒有有效股價時回傳 None"""
+    # closePrice 為最後成交價；當日尚無成交時用昨收。
+    # 不優先用 lastPrice，因為它包含試撮價。
+    for field in ('closePrice', 'previousClose', 'referencePrice', 'lastPrice'):
+        if quote and quote.get(field): return float(quote[field])
+    return None
+
+def get_price_from_fugle(symbol, api_key):
+    """單純取得價格"""
+    return price_from_quote(get_quote(symbol, api_key))
 
 def get_realtime_prices(stock_list):
     """批次取得價格"""
