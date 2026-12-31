@@ -12,6 +12,7 @@ import plotly.express as px
 from datetime import date, datetime
 
 import database
+import journal
 import logic
 import market_data
 
@@ -44,7 +45,26 @@ if "txn_stock_name" not in st.session_state: st.session_state["txn_stock_name"] 
 if "txn_qty" not in st.session_state: st.session_state["txn_qty"] = 0
 if "txn_price" not in st.session_state: st.session_state["txn_price"] = 0.0
 if "txn_notes" not in st.session_state: st.session_state["txn_notes"] = ""
+# 檢討欄位的預設值；提交成功後也用它清空
+PLAN_DEFAULTS = {"txn_entry_reason": journal.UNSET, "txn_stop": 0.0, "txn_target": 0.0,
+                 "txn_exit_reason": journal.UNSET, "txn_followed": journal.UNSET}
+for _key, _default in PLAN_DEFAULTS.items():
+    if _key not in st.session_state: st.session_state[_key] = _default
 if "form_msg" not in st.session_state: st.session_state["form_msg"] = None 
+
+def save_plan(txn_id, action):
+    """儲存買賣理由與計畫價。交易本身已寫入，因此失敗時只回傳錯誤，不讓使用者重送交易。"""
+    if action not in ['買進', '賣出']: return None
+    # 切換交易類別後，沒顯示的欄位會被 Streamlit 移出 session_state，因此要補回預設值
+    plan = {key: st.session_state.get(key, default) for key, default in PLAN_DEFAULTS.items()}
+    reason = plan["txn_entry_reason"] if action == '買進' else plan["txn_exit_reason"]
+    try:
+        entry = journal.build_entry(txn_id, action, journal.SOURCE_LIVE, database.now_tw(),
+                                    reason, plan["txn_stop"], plan["txn_target"], plan["txn_followed"])
+        if journal.has_content(entry): database.save_journal(entry)
+    except Exception as e:
+        return str(e) or type(e).__name__
+    return None
 
 # Callback for Submit
 def submit_callback():
@@ -66,22 +86,28 @@ def submit_callback():
         if not s_name: error_msgs.append("❌ 未輸入「股票名稱」")
     if s_action != '現金股利' and s_qty <= 0: error_msgs.append("❌ 「股數/數量」必須大於 0")
     if s_action in ['買進', '賣出', '入金', '出金'] and s_price <= 0: error_msgs.append("❌ 「單價/金額」必須大於 0")
+    if s_action == '買進':
+        error_msgs += journal.validate_plan(s_price, st.session_state.txn_stop, st.session_state.txn_target)
 
     if error_msgs:
         st.session_state["form_msg"] = {"type": "error", "content": error_msgs}
     else:
         try:
-            database.save_transaction(s_date, s_id, s_name, s_action, s_qty, s_price, s_account, s_notes, s_discount)
+            txn_id = database.save_transaction(s_date, s_id, s_name, s_action, s_qty, s_price, s_account, s_notes, s_discount)
+            journal_error = save_plan(txn_id, s_action)
             st.session_state.txn_stock_id = ""
             st.session_state.txn_stock_name = ""
             st.session_state.txn_qty = 0
             st.session_state.txn_price = 0.0
             st.session_state.txn_notes = ""
+            for key, default in PLAN_DEFAULTS.items(): st.session_state[key] = default
             if is_cash_flow:
                 amount = int(s_qty * s_price)
                 st.session_state["form_msg"] = {"type": "success", "content": f"✅ 成功記錄：{s_action} ${amount:,} (帳戶: {s_account})"}
             else:
                 st.session_state["form_msg"] = {"type": "success", "content": f"✅ 成功新增：{s_name} ({s_id}) {s_action} (折數: {s_discount})"}
+            if journal_error:
+                st.session_state["form_msg"]["warning"] = f"⚠️ 交易已存好，請勿重複提交；但理由與計畫價沒有存到，請到「交易檢討」頁補登。({journal_error})"
         except Exception as e:
             st.session_state["form_msg"] = {"type": "error", "content": [f"寫入失敗: {e}"]}
 
@@ -132,6 +158,14 @@ with st.sidebar:
 
         col3.number_input(qty_label, min_value=0, step=1000, key="txn_qty")
         col4.number_input(price_label, min_value=0.0, step=0.5, format="%.2f", key="txn_price")
+        if input_action == '買進':
+            st.selectbox("進場理由", [journal.UNSET] + journal.ENTRY_REASONS, key="txn_entry_reason")
+            col5, col6 = st.columns(2)
+            col5.number_input("預計停損價", min_value=0.0, step=0.5, format="%.2f", key="txn_stop", help="0 為不設定")
+            col6.number_input("目標價", min_value=0.0, step=0.5, format="%.2f", key="txn_target", help="0 為不設定")
+        elif input_action == '賣出':
+            st.selectbox("出場原因", [journal.UNSET] + journal.EXIT_REASONS, key="txn_exit_reason")
+            st.selectbox("是否照計畫", [journal.UNSET] + journal.PLAN_FOLLOWED, key="txn_followed")
         st.text_area("備註", placeholder="選填", key="txn_notes")
         st.button("💾 提交交易", on_click=submit_callback, use_container_width=True)
         
@@ -169,6 +203,7 @@ with st.sidebar:
         if msg["type"] == "success": st.success(msg["content"])
         elif msg["type"] == "error": 
             for err in msg["content"]: st.error(err)
+        if msg.get("warning"): st.warning(msg["warning"])
 
 # ==============================================================================
 # 3. 主畫面：分頁檢視
