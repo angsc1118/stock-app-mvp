@@ -295,7 +295,7 @@ if not df_raw.empty:
             df_fifo = df_fifo[df_fifo['交易帳戶'] == view_account]
             doubtful = df_fifo[df_fifo['股票代號'].isin(logic.run_fifo(df_raw)['pooled_ids'])]['股票名稱'].tolist()
             if doubtful:
-                st.caption(f"⚠️ 以下股票的買賣帳戶對不上，在此戶的股數僅供參考 (首頁可查看原因)：{'、'.join(doubtful)}")
+                st.caption(f"⚠️ 以下股票的買賣帳戶對不上，在此戶的股數僅供參考：{'、'.join(doubtful)}")
     df_unrealized = logic.combine_accounts(logic.calculate_unrealized_pnl(df_fifo, current_prices))
     missing_prices = logic.summarize_portfolio(df_unrealized)['missing']
     
@@ -325,7 +325,32 @@ if page_mode == "🔍 瀏覽查詢":
 
 tab1, tab2 = st.tabs(["📋 持股庫存 (Overview)", "📂 交易流水帳 (Database)"])
 
+# 只縮小警示的顯示範圍，不影響庫存計算；要改預設期間，調整 index 即可
+MISMATCH_PERIODS = {"近 1 年": 1, "近 3 年": 3, "全部": None}
+
+def render_account_mismatch():
+    """列出買賣帳戶對不上的賣出"""
+    df_issues = logic.find_unmatched_sales(df_raw)
+    if df_issues.empty: return
+    default = list(MISMATCH_PERIODS)[0]
+    today = pd.Timestamp.now(tz="Asia/Taipei").tz_localize(None).normalize()
+
+    def within(period):
+        years = MISMATCH_PERIODS[period]
+        if years is None: return df_issues
+        return df_issues[pd.to_datetime(df_issues['交易日期']) >= today - pd.DateOffset(years=years)]
+
+    recent = within(default)
+    if recent.empty: return
+    with st.expander(f"⚠️ {default}有 {recent['股票'].nunique()} 檔股票的買賣帳戶對不上，分戶數字僅供參考 (點擊查看)", expanded=False):
+        st.caption("這些賣出在記錄的證券戶裡沒有足夠庫存，通常是帳戶選錯、空白，或股票曾轉戶。"
+                   "已改用各戶合計計算，合計庫存不受影響；修正試算表的「交易帳戶」後，分戶數字就會正確。")
+        period = st.radio("賣出日期", list(MISMATCH_PERIODS), horizontal=True)
+        st.dataframe(within(period).sort_values('交易日期', ascending=False), use_container_width=True, hide_index=True)
+
 with tab1:
+    if not df_raw.empty and not filter_txt: render_account_mismatch()
+
     if not df_inventory_display.empty:
         if missing_prices:
             st.warning(f"有 {len(missing_prices)} 檔股票沒有股價，暫時無法計算市值與損益 (顯示 —)。請到首頁按「更新數據」。")
