@@ -2,6 +2,7 @@
 # 檔案名稱: logic.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 買賣帳戶對不上的股票改用跨帳戶配對，已賣出的股票不再留在庫存
 # 2026-12-31: [Fix] 庫存與損益改依證券戶分開做 FIFO；缺股價不再當成 0 元；保留代號前導零
 # 2025-12-11 14:00:00: [Feat] 第四階段：目標進度增加時間維度運算 (Time Pacer)
 # 2025-12-11 13:30:00: [Feat] 第三階段：支援「還款」邏輯 (視為負向現金流)
@@ -93,7 +94,7 @@ def normalize_stock_id(value):
     """
     if value is None or (isinstance(value, float) and pd.isna(value)): return ""
     if isinstance(value, float) and value.is_integer(): value = int(value)
-    sid = str(value).strip()
+    sid = str(value).strip().replace(',', '')  # 數字格式的儲存格可能帶千分位
     if sid.isascii() and sid.isdigit() and 0 < int(sid) and len(sid) <= 3:
         return sid.zfill(5) if len(sid) == 3 else sid.zfill(4)
     return sid
@@ -105,12 +106,30 @@ def normalize_account(value):
 
 def run_fifo(df):
     """
-    依「證券戶 + 股票」分開做先進先出配對，庫存與已實現損益共用此結果。
+    先進先出配對，庫存與已實現損益共用此結果。
+
+    依「證券戶 + 股票」分開配對；但只要某檔股票有賣出在該戶找不到足夠的買進，
+    就表示這檔的帳戶紀錄不可靠 (帳戶選錯、空白或曾轉戶)，整檔改為跨帳戶合併配對，
+    否則已賣出的股票會一直留在買進那一戶的庫存。
+
+    回傳 dict: _match_fifo 的內容，另加
+      account_issues: 分戶配對時股數不足的賣出 (同 sales 格式)
+      pooled_ids:     改為跨帳戶配對的股票代號
+    """
+    by_account = _match_fifo(df)
+    issues = [s for s in by_account['sales'] if s['unmatched_qty']]
+    pooled_ids = {s['stock_id'] for s in issues}
+    result = _match_fifo(df, pooled_ids) if pooled_ids else by_account
+    return {**result, 'account_issues': issues, 'pooled_ids': pooled_ids}
+
+def _match_fifo(df, pooled_ids=frozenset()):
+    """
+    依「證券戶 + 股票」配對；pooled_ids 內的股票不分證券戶。
 
     回傳 dict:
-      open_lots: {(帳戶, 代號): [批次, ...]} 尚未賣出的買進批次
+      open_lots: {(帳戶, 代號): [批次, ...]} 尚未賣出的買進批次，帳戶為買進時的帳戶
       sales:     每筆賣出一個 dict，matches 為其對應的買進批次，
-                 unmatched_qty 為該帳戶找不到買進紀錄的股數
+                 unmatched_qty 為找不到買進紀錄的股數
       dividends: 現金股利
       names:     {代號: 股票名稱}
     """
@@ -121,7 +140,7 @@ def run_fifo(df):
     df['sort_order'] = df['交易類別'].apply(_get_action_sort_order)
     df = df.sort_values(by=['交易日期', 'sort_order']).reset_index(drop=True)
 
-    open_lots, sales, dividends, names = {}, [], [], {}
+    queues, sales, dividends, names = {}, [], [], {}
 
     for _, row in df.iterrows():
         action = row.get('交易類別', '')
@@ -138,7 +157,7 @@ def run_fifo(df):
         other = _safe_float(row.get('其他費用'))
         base = {'txn_id': str(row.get('交易ID', '')).strip(), 'date': row['交易日期'],
                 'account': account, 'stock_id': sid, 'name': name, 'price': price}
-        lots = open_lots.setdefault((account, sid), deque())
+        lots = queues.setdefault((None if sid in pooled_ids else account, sid), deque())
 
         if action in ['買進', '現金增資', '股票股利']:
             if qty <= 0: continue
@@ -159,7 +178,10 @@ def run_fifo(df):
         elif action == '現金股利':
             dividends.append({**base, 'net_amount': qty * price - fee - tax - other})
 
-    return {'open_lots': {k: list(v) for k, v in open_lots.items()},
+    open_lots = {}
+    for lots in queues.values():
+        for lot in lots: open_lots.setdefault((lot['account'], lot['stock_id']), []).append(lot)
+    return {'open_lots': open_lots,
             'sales': sales, 'dividends': dividends, 'names': names}
 
 def calculate_fifo_report(df):
@@ -254,7 +276,7 @@ def calculate_realized_report(df):
     realized_records = []
     for sale in result['sales']:
         matched_qty = sum(m['qty'] for m in sale['matches'])
-        # 該帳戶完全沒有買進紀錄時成本未知，不可當成 0 成本獲利；由 find_unmatched_sales 提示
+        # 完全沒有買進紀錄時成本未知，不可當成 0 成本獲利；由 find_unmatched_sales 提示
         if matched_qty <= EPSILON: continue
         cost_basis = sum(m['qty'] * m['unit_cost'] for m in sale['matches'])
         proceeds = sale['net_proceeds']
@@ -280,11 +302,14 @@ def calculate_realized_report(df):
     return df_res
 
 def find_unmatched_sales(df):
-    """列出「賣出股數超過該證券戶庫存」的交易，通常是帳戶選錯或漏記買進"""
+    """列出「賣出股數超過該證券戶庫存」的交易，通常是帳戶選錯、空白、曾轉戶或漏記買進"""
+    result = run_fifo(df)
+    still_missing = {s['stock_id'] for s in result['sales'] if s['unmatched_qty']}
     return pd.DataFrame([{
-        '交易日期': s['date'].date(), '交易帳戶': s['account'], '股票': f"{s['name']}({s['stock_id']})",
-        '賣出股數': int(s['qty']), '缺少買進紀錄的股數': int(s['unmatched_qty'])
-    } for s in run_fifo(df)['sales'] if s['unmatched_qty']])
+        '交易日期': s['date'].date(), '賣出記在': s['account'], '股票': f"{s['name']}({s['stock_id']})",
+        '賣出股數': int(s['qty']), '該戶不足股數': int(s['unmatched_qty']),
+        '處理方式': '各戶合計仍不足，可能漏記買進' if s['stock_id'] in still_missing else '已改從其他證券戶的庫存扣除'
+    } for s in result['account_issues']])
 
 def calculate_account_balances(df):
     """統計各帳戶的現金餘額 (暴力清洗版)"""

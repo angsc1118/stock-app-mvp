@@ -261,8 +261,9 @@ def render_account_summary(df_raw):
 
     df_unmatched = logic.find_unmatched_sales(df_raw)
     if not df_unmatched.empty:
-        with st.expander(f"⚠️ 有 {len(df_unmatched)} 筆賣出在該證券戶找不到足夠的買進紀錄，這些股數未計入已實現損益"):
-            st.caption("通常是交易帳戶選錯、漏記買進，或股票曾在證券戶之間轉移。請核對下列交易。")
+        with st.expander(f"⚠️ 有 {df_unmatched['股票'].nunique()} 檔股票的買賣帳戶對不上，分戶數字僅供參考 (點擊查看)"):
+            st.caption("這些賣出在記錄的證券戶裡沒有足夠庫存，通常是帳戶選錯、空白，或股票曾轉戶。"
+                       "這些股票已改用各戶合計計算，合計庫存不受影響；修正試算表的「交易帳戶」後，分戶數字就會正確。")
             st.dataframe(df_unmatched, use_container_width=True, hide_index=True)
 
 def render_asset_trend(df_raw):
