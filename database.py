@@ -10,9 +10,11 @@
 import streamlit as st
 import pandas as pd
 import gspread
+from datetime import datetime, timedelta, timezone
 from google.oauth2.service_account import Credentials
 from gspread.utils import numericise
 import logic  # 匯入邏輯層
+import journal
 
 # --- 常數設定 ---
 SHEET_NAME = '交易紀錄'
@@ -21,6 +23,7 @@ ACCOUNT_SHEET_NAME = '交割帳戶設定'
 HISTORY_SHEET_NAME = '資產歷史紀錄'
 WATCHLIST_SHEET_NAME = '自選股清單'
 MP_TABLE_SHEET_NAME = 'mp_table'
+JOURNAL_SHEET_NAME = '交易檢討'
 
 # --- 連線核心 ---
 @st.cache_resource
@@ -152,6 +155,7 @@ def save_transaction(date_val, stock_id, stock_name, action, qty, price, account
     ws.update(range_name=f"A{next_row}", values=[formatted_row])
     
     st.cache_data.clear()
+    return txn_id
 
 # --- 讀取資產歷史紀錄 ---
 def load_asset_history():
@@ -207,3 +211,36 @@ def load_mp_table():
     except Exception as e:
         print(f"Warning: 讀取 mp_table 失敗: {e}")
         return pd.DataFrame()
+
+# --- 交易檢討 (買賣理由與計畫價，獨立工作表，以交易ID對應交易紀錄) ---
+def now_tw():
+    return datetime.now(timezone(timedelta(hours=8))).strftime("%Y-%m-%d %H:%M:%S")
+
+def _get_journal_worksheet(create=False):
+    """取得「交易檢討」工作表；尚未建立時回傳 None，create=True 則自動建立。"""
+    ws_txn = get_worksheet(SHEET_NAME)
+    if not ws_txn: raise Exception(f"找不到工作表: {SHEET_NAME}")
+    book = ws_txn.spreadsheet
+    try:
+        return book.worksheet(JOURNAL_SHEET_NAME)
+    except gspread.WorksheetNotFound:
+        if not create: return None
+        ws = book.add_worksheet(title=JOURNAL_SHEET_NAME, rows=1000, cols=len(journal.JOURNAL_COLUMNS))
+        ws.update(range_name="A1", values=[journal.JOURNAL_COLUMNS])
+        return ws
+
+@st.cache_data(ttl=600)
+def load_journal():
+    """讀取檢討紀錄。讀取失敗會拋出例外，不可當成沒有資料。"""
+    ws = _get_journal_worksheet()
+    rows = ws.get_all_values() if ws else []
+    if not rows: return pd.DataFrame(columns=journal.JOURNAL_COLUMNS)
+    return pd.DataFrame(rows[1:], columns=rows[0])
+
+def save_journal(entry):
+    """新增一列檢討紀錄；修改時也是新增，保留先前內容。"""
+    ws = _get_journal_worksheet(create=True)
+    next_row = len(ws.get_all_values()) + 1
+    if next_row > ws.row_count: ws.add_rows(1000)
+    ws.update(range_name=f"A{next_row}", values=[[str(entry[c]) for c in journal.JOURNAL_COLUMNS]])
+    load_journal.clear()
