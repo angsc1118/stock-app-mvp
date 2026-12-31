@@ -99,7 +99,7 @@ st.markdown("""
     .tight-list-item { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #333333; font-size: 14px; }
     .tight-list-item:last-child { border-bottom: none; }
     .stock-name { font-weight: 600; color: #E0E0E0; }
-    div.stButton > button { background-color: #29B6F6; color: white; border: none; border-radius: 6px; font-weight: 600; height: 42px; transition: all 0.3s ease; }
+    div.stButton > button { background-color: #29B6F6; color: white; border: none; border-radius: 6px; font-weight: 600; height: 42px; white-space: nowrap; transition: all 0.3s ease; }
     div.stButton > button:hover { background-color: #039BE5; color: white; box-shadow: 0 2px 4px rgba(0,0,0,0.2); }
     div.stButton > button:active { background-color: #0277BD; }
     .g-gtitle, .g-xtitle, .g-ytitle { fill: #E0E0E0 !important; }
@@ -190,24 +190,28 @@ with st.sidebar:
 # ==============================================================================
 
 # 頂部標題與更新按鈕
-c_head, c_btn = st.columns([7, 1])
-with c_head:
-    st.markdown("## 🌐 Global Asset Overview")
-with c_btn:
-    if st.button("🔄 更新數據", use_container_width=True):
-        if not df_raw.empty:
-            temp_fifo = logic.calculate_fifo_report(df_raw)
-            if not temp_fifo.empty:
-                stock_ids = temp_fifo['股票代號'].unique().tolist()
-                with st.status("🚀 連線交易所主機中...", expanded=True) as status:
-                    st.write("1. 抓取即時報價...")
-                    prices = market_data.refresh_prices(stock_ids)
-                    st.write("2. 計算技術指標...")
-                    ta_data = market_data.get_batch_technical_analysis(stock_ids)
-                    if prices: status.update(label="✅ 更新完成", state="complete", expanded=False)
-                    else: status.update(label="❌ 抓不到股價，請稍後再試", state="error", expanded=False)
-                st.session_state["ta_data"] = ta_data
-                st.rerun()
+# 橫向容器：視窗較窄時按鈕會整顆換行，文字不會被擠壓
+with st.container(horizontal=True, vertical_alignment="center"):
+    st.markdown("## 🌐 Global Asset Overview", width="stretch")
+    with st.container(horizontal=True, width="content"):
+        open_accounts = not df_raw.empty and st.button("🏦 各證券戶損益")
+        open_trend = not df_raw.empty and st.button("📈 資產成長趨勢")
+        refresh = st.button("🔄 更新數據")
+
+if refresh:
+    if not df_raw.empty:
+        temp_fifo = logic.calculate_fifo_report(df_raw)
+        if not temp_fifo.empty:
+            stock_ids = temp_fifo['股票代號'].unique().tolist()
+            with st.status("🚀 連線交易所主機中...", expanded=True) as status:
+                st.write("1. 抓取即時報價...")
+                prices = market_data.refresh_prices(stock_ids)
+                st.write("2. 計算技術指標...")
+                ta_data = market_data.get_batch_technical_analysis(stock_ids)
+                if prices: status.update(label="✅ 更新完成", state="complete", expanded=False)
+                else: status.update(label="❌ 抓不到股價，請稍後再試", state="error", expanded=False)
+            st.session_state["ta_data"] = ta_data
+            st.rerun()
 
 # --- PART A: KPI 卡片 (動態) ---
 @st.fragment()
@@ -344,10 +348,7 @@ def show_asset_trend(df_raw):
     st.plotly_chart(fig, use_container_width=True, theme=None, config={'displayModeBar': False})
     st.caption(f"最近一筆紀錄：{latest.date()}（每個交易日收盤後自動記錄）")
 
-def render_detail_buttons(df_raw):
-    c_account, c_trend, _ = st.columns([1, 1, 2])
-    if c_account.button("🏦 各證券戶損益", use_container_width=True): show_account_summary(df_raw)
-    if c_trend.button("📈 資產成長趨勢", use_container_width=True): show_asset_trend(df_raw)
+def warn_if_history_stale():
     # 連假最長約 10 天，超過 14 天代表自動記錄可能已停止；平常不顯示
     df_history = load_history()
     if not df_history.empty and (datetime.utcnow() + timedelta(hours=8) - df_history['日期'].iloc[-1]).days > 14:
@@ -478,12 +479,13 @@ def render_charts_section(df_raw):
 if df_raw.empty:
     st.info("目前沒有任何交易資料，請前往「帳務管理」頁面新增第一筆交易。")
 else:
+    if open_accounts: show_account_summary(df_raw)
+    if open_trend: show_asset_trend(df_raw)
+
     # 區塊 1: KPI (動態)
     render_kpi_section(df_raw)
     st.markdown("<br>", unsafe_allow_html=True)
-    
-    render_detail_buttons(df_raw)
-    st.markdown("<br>", unsafe_allow_html=True)
+    warn_if_history_stale()
 
     # 區塊 2: Goals (靜態 - 解決閃爍問題)
     render_goals_section(df_raw, zen_mode)
