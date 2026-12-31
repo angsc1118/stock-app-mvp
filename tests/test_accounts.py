@@ -1,4 +1,5 @@
 import math
+import random
 import sys
 from pathlib import Path
 
@@ -62,12 +63,49 @@ def test_partially_missing_price_only_counts_priced_stocks():
     assert total['market_value'] == 160000
 
 
-def test_sale_without_purchase_in_that_account_is_flagged_not_counted_as_profit():
+@pytest.mark.parametrize('sell_account', ['B', '', ' ', None])
+def test_stock_sold_under_another_account_leaves_inventory(sell_account):
     df = txns(('2026-01-01', '2330', '買進', 1000, 100, 'A'),
-              ('2026-01-02', '2330', '賣出', 1000, 110, 'B'),
-              ('2026-01-03', '2330', '賣出', 2000, 110, 'A'))
+              ('2026-01-02', '2330', '賣出', 1000, 110, sell_account))
+    assert logic.calculate_fifo_report(df).empty
     assert logic.calculate_realized_report(df)['已實現損益'].tolist() == [10000]
-    assert logic.find_unmatched_sales(df)['缺少買進紀錄的股數'].tolist() == [1000, 1000]
+    issues = logic.find_unmatched_sales(df)
+    assert issues['該戶不足股數'].tolist() == [1000] and '其他證券戶' in issues['處理方式'][0]
+
+
+def test_sale_without_any_purchase_is_flagged_not_counted_as_profit():
+    df = txns(('2026-01-01', '2330', '買進', 1000, 100, 'A'), ('2026-01-03', '2330', '賣出', 2000, 110, 'A'))
+    assert logic.calculate_realized_report(df)['已實現損益'].tolist() == [10000]
+    assert '漏記買進' in logic.find_unmatched_sales(df)['處理方式'][0]
+
+
+def pooled_inventory(df):
+    """不分帳戶的先進先出 (分戶功能上線前的算法)，回傳 {代號: (股數, 成本)}"""
+    lots = {}
+    order = df.assign(k=df['交易類別'].map({'買進': 1, '賣出': 2})).sort_values(['交易日期', 'k'], kind='stable')
+    for r in order.to_dict('records'):
+        held = lots.setdefault(r['股票代號'], [])
+        if r['交易類別'] == '買進': held.append([r['股數'], r['單價']]); continue
+        left = r['股數']
+        while left and held:
+            used = min(left, held[0][0]); left -= used; held[0][0] -= used
+            if not held[0][0]: held.pop(0)
+    return {s: (sum(q for q, _ in h), sum(q * p for q, p in h)) for s, h in lots.items() if h}
+
+
+def test_combined_inventory_always_matches_pooled_calculation():
+    rng = random.Random(1)
+    for _ in range(150):
+        rows = [(f'2026-01-{rng.randint(1, 28):02d}', rng.choice(['2330', '2454', '0050']), rng.choice(['買進', '賣出']),
+                 rng.randint(1, 5) * 100, rng.randint(10, 99), rng.choice(['A', 'B', ''])) for _ in range(20)]
+        df = txns(*rows)
+        report = logic.calculate_fifo_report(df)
+        expected = pooled_inventory(df)
+        shares = report.groupby('股票代號')['庫存股數'].sum().to_dict() if not report.empty else {}
+        assert shares == {s: q for s, (q, _) in expected.items()}
+        # 帳戶對不上的股票，連成本也與不分帳戶的算法一致
+        for sid in logic.run_fifo(df)['pooled_ids'] & expected.keys():
+            assert report.loc[report['股票代號'] == sid, '總持有成本 (FIFO)'].sum() == expected[sid][1]
 
 
 def test_fifo_matches_carry_purchase_details():
@@ -79,7 +117,7 @@ def test_fifo_matches_carry_purchase_details():
 
 @pytest.mark.parametrize('raw,expected', [
     ('0050', '0050'), (50, '0050'), ('50', '0050'), (878, '00878'), ('00631L', '00631L'),
-    (2330, '2330'), (2330.0, '2330'), (' 006208 ', '006208'), ('', ''), (None, '')])
+    (2330, '2330'), (2330.0, '2330'), (' 006208 ', '006208'), ('3,017', '3017'), ('', ''), (None, '')])
 def test_normalize_stock_id(raw, expected):
     assert logic.normalize_stock_id(raw) == expected
 

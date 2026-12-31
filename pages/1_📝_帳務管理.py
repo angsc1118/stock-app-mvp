@@ -291,7 +291,11 @@ if not df_raw.empty:
     if not df_fifo.empty:
         ALL_ACCOUNTS = "全部 (合計)"
         view_account = st.selectbox("🏦 檢視證券戶 (套用於持股庫存)", [ALL_ACCOUNTS] + sorted(df_fifo['交易帳戶'].unique()))
-        if view_account != ALL_ACCOUNTS: df_fifo = df_fifo[df_fifo['交易帳戶'] == view_account]
+        if view_account != ALL_ACCOUNTS:
+            df_fifo = df_fifo[df_fifo['交易帳戶'] == view_account]
+            doubtful = df_fifo[df_fifo['股票代號'].isin(logic.run_fifo(df_raw)['pooled_ids'])]['股票名稱'].tolist()
+            if doubtful:
+                st.caption(f"⚠️ 以下股票的買賣帳戶對不上，在此戶的股數僅供參考 (首頁可查看原因)：{'、'.join(doubtful)}")
     df_unrealized = logic.combine_accounts(logic.calculate_unrealized_pnl(df_fifo, current_prices))
     missing_prices = logic.summarize_portfolio(df_unrealized)['missing']
     
