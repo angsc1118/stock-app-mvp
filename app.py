@@ -2,7 +2,7 @@
 # 檔案名稱: app.py
 # 
 # 修改歷程:
-# 2026-12-31: [Feat] 新增各證券戶損益與資產成長趨勢；缺股價時不再顯示虧損 100%
+# 2026-12-31: [Feat] 新增各證券戶損益與資產成長趨勢 (按鈕彈出)；缺股價時不再顯示虧損 100%
 # 2026-07-13 09:00:00: [Fix] Stock Allocation 圖表改用 go.Pie() 取代 px.pie()，排查「更新數據」後首次繪製圓餅圖時 Segmentation fault 的問題
 # 2026-07-13 07:30:00: [Fix] 拿掉 KPI/Charts 兩個 Fragment 的 run_every=60，此參數並未帶來實際效益 (資料只在按下更新按鈕時才會變動)，且是先前「放置 60 秒後崩潰」的觸發點
 # 2025-12-11 15:52:00: [Refactor] 方案 A 實作：將 Dashboard 拆分為 KPI(動)、Goals(靜)、Charts(動) 三區塊
@@ -14,6 +14,7 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 from datetime import date, datetime, timedelta
+import html
 import time
 import math
 
@@ -80,6 +81,20 @@ st.markdown("""
     .goal-alert { color: #FF5252; font-weight: bold; margin-left: 10px; font-size: 13px; }
     .goal-advice { font-size: 12px; color: #FFAB91; margin-top: 5px; font-style: italic; }
 
+    /* 彈出視窗：首頁固定為深色，視窗也固定深色，避免淺色主題下看不清楚 */
+    div[data-testid="stDialog"] > div { background-color: #161925 !important; color: #FAFAFA !important; border: 1px solid #333333; }
+    [role="dialog"] h1, [role="dialog"] h2, [role="dialog"] label p, [role="dialog"] button[aria-label="Close"] { color: #FAFAFA !important; }
+    [role="dialog"] div[data-testid="stCaptionContainer"], [role="dialog"] div[data-testid="stCaptionContainer"] p { color: #B0B0B0 !important; opacity: 1 !important; }
+    .dlg-tiles { display: flex; flex-wrap: wrap; gap: 12px; margin-bottom: 16px; }
+    .dlg-tile { flex: 1 1 160px; background-color: #1E2130; border-radius: 10px; padding: 14px 18px; }
+    .dlg-value { color: #FAFAFA; font-size: 24px; font-weight: 700; margin-top: 4px; }
+    .dlg-scroll { overflow-x: auto; }
+    .dlg-scroll table.dlg-table { width: 100%; border-collapse: collapse; font-size: 14px; font-variant-numeric: tabular-nums; }
+    .dlg-scroll .dlg-table th, .dlg-scroll .dlg-table td { padding: 10px 12px; text-align: right; white-space: nowrap; border: none; border-bottom: 1px solid #2A2E3D; color: #FAFAFA; }
+    .dlg-scroll .dlg-table th { color: #B0B0B0; font-weight: 500; }
+    .dlg-scroll .dlg-table th:first-child, .dlg-scroll .dlg-table td:first-child { text-align: left; }
+    .dlg-scroll .dlg-table tr.dlg-total td { font-weight: 700; background-color: #1E2130; border-bottom: none; }
+
     /* 其他元件 */
     .tight-list-item { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #333333; font-size: 14px; }
     .tight-list-item:last-child { border-bottom: none; }
@@ -133,7 +148,7 @@ def goal_progress_bar(name, current, target, percent, time_info, zen_mode):
         elif time_info['status'] == 'ahead':
             alert_html = '<span style="color:#00E676; margin-left:10px; font-size:13px;">🚀 超前進度</span>'
 
-    html = f"""
+    goal_html = f"""
     <div class="goal-container">
         <div class="goal-header">
             <span>🎯 {name} {alert_html}</span>
@@ -150,7 +165,7 @@ def goal_progress_bar(name, current, target, percent, time_info, zen_mode):
         {advice_html}
     </div>
     """
-    st.markdown(html, unsafe_allow_html=True)
+    st.markdown(goal_html, unsafe_allow_html=True)
 
 # 3. 初始化 Session
 if "realtime_prices" not in st.session_state: st.session_state["realtime_prices"] = {}
@@ -233,79 +248,110 @@ def render_kpi_section(df_raw):
         dashboard_card("Invested Cost", f"${int(total_cost):,}", "Total Cost Basis", "green", "#78909C")
 
 # --- 各證券戶損益與資產趨勢 ---
-def render_account_summary(df_raw):
-    """各證券戶損益與合計"""
-    st.markdown("##### 🏦 各證券戶損益")
+def pnl_html(value, fmt="{:+,.0f}"):
+    if pd.isna(value): return '<span style="color:#8A8F9C;">—</span>'
+    if value == 0: return fmt.replace("+", "").format(value)
+    color = "#00E676" if value > 0 else "#FF5252"
+    return f'<span style="color:{color};">{fmt.format(value)}</span>'
+
+def summary_tiles(tiles):
+    """彈出視窗上方的重點數字；tiles 為 [(標題, 內容 HTML), ...]"""
+    cells = "".join(f'<div class="dlg-tile"><div class="metric-label">{label}</div><div class="dlg-value">{value}</div></div>'
+                    for label, value in tiles)
+    st.markdown(f'<div class="dlg-tiles">{cells}</div>', unsafe_allow_html=True)
+
+@st.dialog("🏦 各證券戶損益", width="large")
+def show_account_summary(df_raw):
     df_unrealized = logic.calculate_unrealized_pnl(
         logic.calculate_fifo_report(df_raw), st.session_state.get("realtime_prices", {}))
     df_acc = logic.calculate_account_summary(df_raw, df_unrealized, logic.calculate_realized_report(df_raw))
     if df_acc.empty:
-        st.info("尚無帳戶資料")
+        notice("尚無帳戶資料")
         return
 
     total = logic.summarize_portfolio(df_unrealized)
+    if total['missing']:
+        notice(f"有 {len(total['missing'])} 檔缺股價，市值暫以成本估算。請先按「更新數據」。")
     sum_cols = ['現金餘額', '持股成本', '股票市值', '已實現損益 (含股息)', '總資產']
     total_row = {'證券戶': '合計', **df_acc[sum_cols].sum().to_dict(),
                  '未實現損益': total['pnl'], '報酬率 (%)': total['return_pct']}
-    df_show = pd.concat([df_acc.drop(columns='缺股價檔數'), pd.DataFrame([total_row])], ignore_index=True)
-    pnl_cols = ['未實現損益', '報酬率 (%)', '已實現損益 (含股息)']
-    df_show[pnl_cols] = df_show[pnl_cols].astype(float)
+    summary_tiles([("總資產", f"${total_row['總資產']:,.0f}"),
+                   ("未實現損益", pnl_html(total_row['未實現損益'])),
+                   ("已實現損益 (含股息)", pnl_html(total_row['已實現損益 (含股息)']))])
 
-    formats = {c: "{:,.0f}" for c in df_show.columns if c != '證券戶'}
-    formats['報酬率 (%)'] = "{:,.2f}%"
-    st.dataframe(
-        df_show.style.format(formats, na_rep="—")
-        .map(lambda v: "color: #00A152" if v > 0 else "color: #E53935" if v < 0 else "", subset=pnl_cols),
-        use_container_width=True, hide_index=True
-    )
+    def row_html(r, css=""):
+        numbers = [f"{r[c]:,.0f}" for c in ['總資產', '現金餘額', '股票市值', '持股成本']]
+        numbers += [pnl_html(r['未實現損益']), pnl_html(r['報酬率 (%)'], "{:+,.2f}%"), pnl_html(r['已實現損益 (含股息)'])]
+        return f'<tr class="{css}"><td>{html.escape(str(r["證券戶"]))}</td>' + "".join(f"<td>{n}</td>" for n in numbers) + "</tr>"
 
-    df_unmatched = logic.find_unmatched_sales(df_raw)
-    if not df_unmatched.empty:
-        with st.expander(f"⚠️ 有 {df_unmatched['股票'].nunique()} 檔股票的買賣帳戶對不上，分戶數字僅供參考 (點擊查看)"):
-            st.caption("這些賣出在記錄的證券戶裡沒有足夠庫存，通常是帳戶選錯、空白，或股票曾轉戶。"
-                       "這些股票已改用各戶合計計算，合計庫存不受影響；修正試算表的「交易帳戶」後，分戶數字就會正確。")
-            st.dataframe(df_unmatched, use_container_width=True, hide_index=True)
+    rows = df_acc.sort_values('總資產', ascending=False).to_dict('records')
+    heads = ['證券戶', '總資產', '現金', '股票市值', '持股成本', '未實現損益', '報酬率', '已實現損益']
+    st.markdown('<div class="dlg-scroll"><table class="dlg-table"><thead><tr>' + "".join(f"<th>{h}</th>" for h in heads)
+                + "</tr></thead><tbody>" + "".join(row_html(r) for r in rows) + row_html(total_row, "dlg-total")
+                + "</tbody></table></div>", unsafe_allow_html=True)
 
-def render_asset_trend(df_raw):
-    """資產成長趨勢 (資料來自每日自動快照與手動記錄)"""
-    c_title, c_record = st.columns([4, 1])
-    c_title.markdown("##### 📈 資產成長趨勢")
+def load_history():
+    df = database.load_asset_history()
+    if df.empty: return df
+    df['日期'] = pd.to_datetime(df['日期'])
+    return df.sort_values('日期').drop_duplicates(subset=['日期'], keep='last')
+
+def record_today(df_raw):
     today_tw = (datetime.utcnow() + timedelta(hours=8)).date()
+    df_fifo = logic.calculate_fifo_report(df_raw)
+    stock_ids = df_fifo['股票代號'].unique().tolist() if not df_fifo.empty else []
+    totals = logic.summarize_portfolio(
+        logic.calculate_unrealized_pnl(df_fifo, st.session_state.get("realtime_prices", {})))
+    failed = [s for s in st.session_state.get("price_failed", []) if s in stock_ids]
+    # 股價不完整或不是今天抓的，存進去會讓資產歷史失真
+    if stock_ids and (totals['missing'] or failed
+                      or not str(st.session_state.get("price_update_time")).startswith(str(today_tw))):
+        notice("股價尚未在今天完整更新，未寫入紀錄。請先按「更新數據」。")
+    else:
+        cash, stock = sum(logic.calculate_account_balances(df_raw).values()), totals['market_value']
+        try:
+            database.save_asset_history(today_tw, int(cash + stock), int(cash), int(stock))
+            st.toast(f"✅ 已記錄今日資產: ${int(cash + stock):,}", icon="💾")
+        except Exception as e:
+            st.toast(f"❌ 記錄失敗: {e}", icon="⚠️")
 
-    if c_record.button("📝 記錄今日資產", use_container_width=True):
-        df_fifo = logic.calculate_fifo_report(df_raw)
-        stock_ids = df_fifo['股票代號'].unique().tolist() if not df_fifo.empty else []
-        totals = logic.summarize_portfolio(
-            logic.calculate_unrealized_pnl(df_fifo, st.session_state.get("realtime_prices", {})))
-        failed = [s for s in st.session_state.get("price_failed", []) if s in stock_ids]
-        # 股價不完整或不是今天抓的，存進去會讓資產歷史失真
-        if stock_ids and (totals['missing'] or failed
-                          or not str(st.session_state.get("price_update_time")).startswith(str(today_tw))):
-            notice("股價尚未在今天完整更新，未寫入紀錄。請先按「更新數據」。")
-        else:
-            cash, stock = sum(logic.calculate_account_balances(df_raw).values()), totals['market_value']
-            try:
-                database.save_asset_history(today_tw, int(cash + stock), int(cash), int(stock))
-                st.toast(f"✅ 已記錄今日資產: ${int(cash + stock):,}", icon="💾")
-            except Exception as e:
-                st.toast(f"❌ 記錄失敗: {e}", icon="⚠️")
+TREND_RANGES = {"近 3 個月": 90, "近 1 年": 365, "全部": None}
 
-    df_history = database.load_asset_history()
+@st.dialog("📈 資產成長趨勢", width="large")
+def show_asset_trend(df_raw):
+    """資料來自每日自動快照與手動記錄"""
+    c_range, c_record = st.columns([3, 1], vertical_alignment="center")
+    days = TREND_RANGES[c_range.radio("期間", list(TREND_RANGES), index=1, horizontal=True, label_visibility="collapsed")]
+    if c_record.button("📝 記錄今日資產", use_container_width=True): record_today(df_raw)
+
+    df_history = load_history()
     if df_history.empty:
-        st.info("尚無歷史資產紀錄")
+        notice("尚無歷史資產紀錄")
         return
-    df_history['日期'] = pd.to_datetime(df_history['日期'])
-    df_history = df_history.sort_values('日期').drop_duplicates(subset=['日期'], keep='last')
-    latest = df_history['日期'].iloc[-1].date()
-    st.caption(f"最近一筆紀錄：{latest}（每個交易日收盤後自動記錄）")
-    # 連假最長約 10 天，超過 14 天代表自動記錄可能已停止
-    if (today_tw - latest).days > 14:
-        notice("資產已超過 14 天沒有自動記錄，請到 GitHub 儲存庫的 Actions 頁面查看「每日資產快照」是否停用或失敗。")
-    fig = go.Figure(go.Scatter(x=df_history['日期'], y=df_history['總資產'], mode='lines+markers',
-                               line=dict(color='#29B6F6', width=3)))
-    fig.update_layout(template="plotly_dark", height=300, margin=dict(t=10, b=10, l=10, r=10), yaxis=dict(tickformat=",.0f"),
+    latest = df_history['日期'].iloc[-1]
+    if days: df_history = df_history[df_history['日期'] >= latest - timedelta(days=days)]
+    values = df_history['總資產'].map(logic._safe_float)
+    summary_tiles([("最新總資產", f"${values.iloc[-1]:,.0f}"),
+                   ("較前一筆", pnl_html(values.iloc[-1] - values.iloc[-2] if len(values) > 1 else float('nan'))),
+                   ("期間變化", pnl_html(values.iloc[-1] - values.iloc[0] if len(values) > 1 else float('nan')))])
+
+    fig = go.Figure(go.Scatter(x=df_history['日期'], y=values, mode='lines+markers' if len(values) <= 40 else 'lines',
+                               line=dict(color='#29B6F6', width=3), hovertemplate='%{x|%Y-%m-%d}<br>$%{y:,.0f}<extra></extra>'))
+    axis = dict(gridcolor='#2A2E3D', zeroline=False, tickfont=dict(color='#B0B0B0'))
+    fig.update_layout(height=340, margin=dict(t=10, b=40, l=90, r=30), showlegend=False,
+                      xaxis=dict(axis, showgrid=False, tickformat='%Y-%m-%d', nticks=6), yaxis=dict(axis, tickformat=",.0f"),
                       paper_bgcolor='rgba(0,0,0,0)', plot_bgcolor='rgba(0,0,0,0)', font=dict(color='#E0E0E0'))
-    st.plotly_chart(fig, use_container_width=True)
+    st.plotly_chart(fig, use_container_width=True, theme=None, config={'displayModeBar': False})
+    st.caption(f"最近一筆紀錄：{latest.date()}（每個交易日收盤後自動記錄）")
+
+def render_detail_buttons(df_raw):
+    c_account, c_trend, _ = st.columns([1, 1, 2])
+    if c_account.button("🏦 各證券戶損益", use_container_width=True): show_account_summary(df_raw)
+    if c_trend.button("📈 資產成長趨勢", use_container_width=True): show_asset_trend(df_raw)
+    # 連假最長約 10 天，超過 14 天代表自動記錄可能已停止；平常不顯示
+    df_history = load_history()
+    if not df_history.empty and (datetime.utcnow() + timedelta(hours=8) - df_history['日期'].iloc[-1]).days > 14:
+        notice("資產已超過 14 天沒有自動記錄，請到 GitHub 儲存庫的 Actions 頁面查看「每日資產快照」是否停用或失敗。")
 
 # --- PART B: Financial Goals (靜態, 不自動刷新) ---
 def render_goals_section(df_raw, zen_mode):
@@ -436,8 +482,7 @@ else:
     render_kpi_section(df_raw)
     st.markdown("<br>", unsafe_allow_html=True)
     
-    render_account_summary(df_raw)
-    render_asset_trend(df_raw)
+    render_detail_buttons(df_raw)
     st.markdown("<br>", unsafe_allow_html=True)
 
     # 區塊 2: Goals (靜態 - 解決閃爍問題)
