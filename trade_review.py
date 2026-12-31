@@ -1,40 +1,19 @@
 # ==============================================================================
-# 檔案名稱: pages/3_Trade_Review.py
+# 檔案名稱: trade_review.py
 #
-# 【交易檢討】比對買進時的計畫價與實際賣出價，並可補登舊交易的理由與計畫。
+# 【交易檢討畫面】供「交易回顧」頁使用：比對買進時的計畫價與實際賣出價，
+# 並可補登舊交易的理由與計畫。補登只寫入「交易檢討」工作表，不改動交易紀錄。
 # ==============================================================================
 
-import pandas as pd
 import streamlit as st
 
 import database
 import journal
 import logic
 
-st.set_page_config(page_title="交易檢討", layout="wide", page_icon="🔍")
-st.title("🔍 交易檢討")
 
-df_raw = database.load_data()
-if df_raw.empty:
-    st.info("目前沒有任何交易資料。")
-    st.stop()
-
-try:
-    df_journal = database.load_journal()
-except Exception as e:
-    # 讀不到檢討紀錄時不可當成「沒有計畫」繼續算，否則判定會是錯的
-    st.error(f"讀取檢討紀錄失敗，請稍後重新整理：{e}")
-    st.stop()
-
-if st.session_state.get("review_msg"):
-    st.success(st.session_state.pop("review_msg"))
-
-tab_review, tab_fill = st.tabs(["📊 計畫 vs 實際", "✏️ 補登理由與計畫"])
-
-# ==============================================================================
-# 1. 計畫與實際成交比對
-# ==============================================================================
-with tab_review:
+def render_review(df_raw, df_journal):
+    """計畫與實際成交比對"""
     c1, c2, c3 = st.columns(3)
     tolerance = c3.slider("容許誤差 (%)", 0.0, 5.0, 1.0, 0.5,
                           help="成交價與計畫價相差在此範圍內，視為照計畫價成交") / 100
@@ -86,10 +65,12 @@ with tab_review:
         )
         st.caption("一次賣出若對應多筆買進，會依先進先出拆成多列，各自與當時的計畫比對。損益已扣手續費與交易稅。")
 
-# ==============================================================================
-# 2. 補登：只新增到「交易檢討」工作表，不改動原本的交易紀錄
-# ==============================================================================
-with tab_fill:
+
+def render_fill(df_raw, df_journal):
+    """補登理由與計畫"""
+    if st.session_state.get("review_msg"):
+        st.success(st.session_state.pop("review_msg"))
+
     trades = journal.list_editable_trades(df_raw, df_journal)
     if not trades.empty and st.toggle("只列出還沒填的交易", value=True):
         trades = trades[~trades["已填"]]

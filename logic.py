@@ -2,7 +2,10 @@
 # 檔案名稱: logic.py
 # 
 # 修改歷程:
+# 2026-12-31: [Fix] 買賣帳戶對不上的股票改用跨帳戶配對，已賣出的股票不再留在庫存
 # 2026-12-31: [Fix] 庫存與損益改依證券戶分開做 FIFO；缺股價不再當成 0 元；保留代號前導零
+# 2025-12-11 14:00:00: [Feat] 第四階段：目標進度增加時間維度運算 (Time Pacer)
+# 2025-12-11 13:30:00: [Feat] 第三階段：支援「還款」邏輯 (視為負向現金流)
 # 2025-11-24 17:10:00: [Fix] 修正 calculate_volume_ratio 量比公式；統一單位為「張」(將 Vol10 除以 1000)
 # 2025-11-24 13:00:00: [Fix] 強化 calculate_account_balances，使用 regex 強制清除 $ 與 , 避免字串串接錯誤
 # 2025-11-24 09:45:00: [Fix] 強制同日交易排序：先買進後賣出
@@ -46,7 +49,7 @@ def calculate_fees(qty, price, action, discount=1.0, stock_id=""):
         net_cash_flow = gross_amount - total_fees
     elif action == '入金':
         net_cash_flow = gross_amount
-    elif action == '出金':
+    elif action in ['出金', '還款']:
         net_cash_flow = -gross_amount
         
     return {
@@ -91,7 +94,7 @@ def normalize_stock_id(value):
     """
     if value is None or (isinstance(value, float) and pd.isna(value)): return ""
     if isinstance(value, float) and value.is_integer(): value = int(value)
-    sid = str(value).strip()
+    sid = str(value).strip().replace(',', '')  # 數字格式的儲存格可能帶千分位
     if sid.isascii() and sid.isdigit() and 0 < int(sid) and len(sid) <= 3:
         return sid.zfill(5) if len(sid) == 3 else sid.zfill(4)
     return sid
@@ -103,26 +106,45 @@ def normalize_account(value):
 
 def run_fifo(df):
     """
-    依「證券戶 + 股票」分開做先進先出配對，庫存與已實現損益共用此結果。
+    先進先出配對，庫存與已實現損益共用此結果。
+
+    依「證券戶 + 股票」分開配對；但只要某檔股票有賣出在該戶找不到足夠的買進，
+    就表示這檔的帳戶紀錄不可靠 (帳戶選錯、空白或曾轉戶)，整檔改為跨帳戶合併配對，
+    否則已賣出的股票會一直留在買進那一戶的庫存。
+
+    回傳 dict: _match_fifo 的內容，另加
+      account_issues: 分戶配對時股數不足的賣出 (同 sales 格式)
+      pooled_ids:     改為跨帳戶配對的股票代號
+    """
+    by_account = _match_fifo(df)
+    issues = [s for s in by_account['sales'] if s['unmatched_qty']]
+    pooled_ids = {s['stock_id'] for s in issues}
+    result = _match_fifo(df, pooled_ids) if pooled_ids else by_account
+    return {**result, 'account_issues': issues, 'pooled_ids': pooled_ids}
+
+def _match_fifo(df, pooled_ids=frozenset()):
+    """
+    依「證券戶 + 股票」配對；pooled_ids 內的股票不分證券戶。
 
     回傳 dict:
-      open_lots: {(帳戶, 代號): [批次, ...]} 尚未賣出的買進批次
+      open_lots: {(帳戶, 代號): [批次, ...]} 尚未賣出的買進批次，帳戶為買進時的帳戶
       sales:     每筆賣出一個 dict，matches 為其對應的買進批次，
-                 unmatched_qty 為該帳戶找不到買進紀錄的股數
+                 unmatched_qty 為找不到買進紀錄的股數
       dividends: 現金股利
       names:     {代號: 股票名稱}
     """
+    if df.empty: return {'open_lots': {}, 'sales': [], 'dividends': [], 'names': {}}
     df = df.copy()
     df.columns = df.columns.str.strip()
     df['交易日期'] = pd.to_datetime(df['交易日期'])
     df['sort_order'] = df['交易類別'].apply(_get_action_sort_order)
     df = df.sort_values(by=['交易日期', 'sort_order']).reset_index(drop=True)
 
-    open_lots, sales, dividends, names = {}, [], [], {}
+    queues, sales, dividends, names = {}, [], [], {}
 
     for _, row in df.iterrows():
         action = row.get('交易類別', '')
-        if action in ['入金', '出金']: continue
+        if action in ['入金', '出金', '還款']: continue
         sid = normalize_stock_id(row.get('股票代號', ''))
         name = str(row.get('股票名稱', '')).strip()
         account = normalize_account(row.get('交易帳戶', ''))
@@ -135,7 +157,7 @@ def run_fifo(df):
         other = _safe_float(row.get('其他費用'))
         base = {'txn_id': str(row.get('交易ID', '')).strip(), 'date': row['交易日期'],
                 'account': account, 'stock_id': sid, 'name': name, 'price': price}
-        lots = open_lots.setdefault((account, sid), deque())
+        lots = queues.setdefault((None if sid in pooled_ids else account, sid), deque())
 
         if action in ['買進', '現金增資', '股票股利']:
             if qty <= 0: continue
@@ -156,7 +178,10 @@ def run_fifo(df):
         elif action == '現金股利':
             dividends.append({**base, 'net_amount': qty * price - fee - tax - other})
 
-    return {'open_lots': {k: list(v) for k, v in open_lots.items()},
+    open_lots = {}
+    for lots in queues.values():
+        for lot in lots: open_lots.setdefault((lot['account'], lot['stock_id']), []).append(lot)
+    return {'open_lots': open_lots,
             'sales': sales, 'dividends': dividends, 'names': names}
 
 def calculate_fifo_report(df):
@@ -251,7 +276,7 @@ def calculate_realized_report(df):
     realized_records = []
     for sale in result['sales']:
         matched_qty = sum(m['qty'] for m in sale['matches'])
-        # 該帳戶完全沒有買進紀錄時成本未知，不可當成 0 成本獲利；由 find_unmatched_sales 提示
+        # 完全沒有買進紀錄時成本未知，不可當成 0 成本獲利；由 find_unmatched_sales 提示
         if matched_qty <= EPSILON: continue
         cost_basis = sum(m['qty'] * m['unit_cost'] for m in sale['matches'])
         proceeds = sale['net_proceeds']
@@ -277,11 +302,14 @@ def calculate_realized_report(df):
     return df_res
 
 def find_unmatched_sales(df):
-    """列出「賣出股數超過該證券戶庫存」的交易，通常是帳戶選錯或漏記買進"""
+    """列出「賣出股數超過該證券戶庫存」的交易，通常是帳戶選錯、空白、曾轉戶或漏記買進"""
+    result = run_fifo(df)
+    still_missing = {s['stock_id'] for s in result['sales'] if s['unmatched_qty']}
     return pd.DataFrame([{
-        '交易日期': s['date'].date(), '交易帳戶': s['account'], '股票': f"{s['name']}({s['stock_id']})",
-        '賣出股數': int(s['qty']), '缺少買進紀錄的股數': int(s['unmatched_qty'])
-    } for s in run_fifo(df)['sales'] if s['unmatched_qty']])
+        '交易日期': s['date'].date(), '賣出記在': s['account'], '股票': f"{s['name']}({s['stock_id']})",
+        '賣出股數': int(s['qty']), '該戶不足股數': int(s['unmatched_qty']),
+        '處理方式': '各戶合計仍不足，可能漏記買進' if s['stock_id'] in still_missing else '已改從其他證券戶的庫存扣除'
+    } for s in result['account_issues']])
 
 def calculate_account_balances(df):
     """統計各帳戶的現金餘額 (暴力清洗版)"""
@@ -357,3 +385,105 @@ def calculate_volume_ratio(current_vol, vol_10ma, multiplier):
         
     ratio = est_vol / vol_10ma_sheets
     return int(est_vol), round(ratio, 2)
+
+# --- [Updated] 目標進度運算 (含時間維度 + 獲利目標自動追蹤) ---
+def calculate_goal_progress(df_goals, df_txn):
+    if df_goals.empty: return []
+
+    # 1. 預先計算資料：還款累計
+    current_repay_map = {}
+    if not df_txn.empty:
+        df_repay = df_txn[df_txn['交易類別'] == '還款'].copy()
+        if not df_repay.empty:
+            df_repay['淨收付金額'] = pd.to_numeric(df_repay['淨收付金額'].astype(str).str.replace(',', ''), errors='coerce').abs()
+            current_repay_map = df_repay.groupby('股票名稱')['淨收付金額'].sum().to_dict()
+
+    # 2. 預先計算資料：已實現損益 (供獲利目標使用)
+    df_realized = calculate_realized_report(df_txn)
+    if not df_realized.empty:
+        # 確保日期格式為 datetime 以便比較
+        df_realized['交易日期'] = pd.to_datetime(df_realized['交易日期'])
+
+    goals_data = []
+    today = datetime.now()
+
+    for _, row in df_goals.iterrows():
+        name = str(row.get('目標名稱', '')).strip()
+        target = float(row.get('目標金額', 0))
+        goal_type = str(row.get('目標類型', '還款')).strip() # 讀取類型
+        
+        if target <= 0: continue
+        
+        current = 0.0
+        start_date_str = str(row.get('起始日期', ''))
+        end_date_str = str(row.get('截止日期', ''))
+        
+        # --- 分流邏輯 ---
+        if goal_type == '獲利':
+            # 獲利型：計算區間內的已實現損益
+            if not df_realized.empty:
+                try:
+                    s_dt = pd.to_datetime(start_date_str)
+                    e_dt = pd.to_datetime(end_date_str)
+                    # 篩選日期區間
+                    mask = (df_realized['交易日期'] >= s_dt) & (df_realized['交易日期'] <= e_dt)
+                    profit_sum = df_realized.loc[mask, '已實現損益'].sum()
+                    # 若虧損 (負值)，顯示 0 (依需求不顯示負進度)
+                    current = max(0, profit_sum)
+                except:
+                    current = 0
+        else:
+            # 還款型 (預設)：讀取還款累計 Map
+            current = current_repay_map.get(name, 0.0)
+        
+        # --- 通用進度計算 ---
+        pct = (current / target) * 100
+        if pct > 100: pct = 100
+        
+        # 時間維度計算
+        time_info = {
+            'has_date': False,
+            'time_pct': 0,
+            'remaining_months': 0,
+            'monthly_needed': 0,
+            'status': 'normal'
+        }
+        
+        try:
+            start_dt = pd.to_datetime(start_date_str)
+            end_dt = pd.to_datetime(end_date_str)
+            
+            if pd.notna(start_dt) and pd.notna(end_dt) and end_dt > start_dt:
+                time_info['has_date'] = True
+                total_days = (end_dt - start_dt).days
+                elapsed_days = (today - start_dt).days
+                
+                if elapsed_days < 0: t_pct = 0
+                elif elapsed_days > total_days: t_pct = 100
+                else: t_pct = (elapsed_days / total_days) * 100
+                
+                time_info['time_pct'] = t_pct
+                
+                # 落後判斷 (寬容 5%)
+                if pct < (t_pct - 5): time_info['status'] = 'behind'
+                elif pct > (t_pct + 5): time_info['status'] = 'ahead'
+                
+                # 剩餘所需計算
+                if current < target and end_dt > today:
+                    remaining_days = (end_dt - today).days
+                    remaining_months = max(remaining_days / 30, 1)
+                    monthly_needed = (target - current) / remaining_months
+                    time_info['remaining_months'] = remaining_months
+                    time_info['monthly_needed'] = monthly_needed
+        except:
+            pass
+
+        goals_data.append({
+            'name': name,
+            'target': target,
+            'current': current,
+            'percent': pct,
+            'time_info': time_info
+        })
+        
+    return goals_data

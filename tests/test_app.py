@@ -11,7 +11,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / 'tests'))
 import database
 import market_data
-from test_logic import txns
+from test_accounts import txns
 
 
 @pytest.fixture
@@ -25,6 +25,7 @@ def env(monkeypatch):
     monkeypatch.setattr(database, 'get_stock_info_map', lambda: {'2330': '台積電'})
     monkeypatch.setattr(database, 'get_account_settings', lambda: {'A': 0.6, 'B': 0.6})
     monkeypatch.setattr(database, 'load_mp_table', lambda: pd.DataFrame())
+    monkeypatch.setattr(database, 'load_goals', lambda: pd.DataFrame())
     monkeypatch.setattr(database, 'load_watchlist', lambda: pd.DataFrame())
     monkeypatch.setattr(database, 'save_asset_history', lambda *a: state['saved'].append(a))
 
@@ -49,19 +50,19 @@ def click(at, label):
 
 
 def pnl(at):
-    return next(m.value for m in at.metric if '未實現損益' in m.label)
+    return next(m.value for m in at.markdown if 'TOTAL NET WORTH' in m.value).split('Unrealized: ')[1].split('<')[0]
 
 
 def test_no_price_shows_not_updated_and_blocks_saving(env):
     at = run()
     assert pnl(at) == '尚未更新'
     click(at, '記錄今日資產')
-    assert env['saved'] == [] and at.error
+    assert env['saved'] == [] and any('未寫入紀錄' in m.value for m in at.markdown)
 
 
 def test_after_update_shows_accounts_and_allows_saving(env):
     at = run()
-    click(at, '更新股價')
+    click(at, '更新數據')
     assert pnl(at).startswith('$')
     table = next(d.value for d in at.dataframe if '證券戶' in d.value.columns)
     assert table['證券戶'].tolist() == ['A', 'B', 'C', '合計']
@@ -74,28 +75,28 @@ def test_after_update_shows_accounts_and_allows_saving(env):
 def test_partial_failure_blocks_saving(env):
     env['prices'] = {'2330': 150.0}
     at = run()
-    click(at, '更新股價')
+    click(at, '更新數據')
     click(at, '記錄今日資產')
     assert env['saved'] == []
 
 
-def test_auto_refresh_fetches_prices(env):
+def test_missing_price_is_not_shown_as_loss(env):
     at = run()
-    assert env['fetched'] == []
-    at.toggle[0].set_value(True).run()
+    text = ' '.join(m.value for m in at.markdown)
+    assert '檔缺股價' in text and '&lt; -20%' not in text and 'All Clear' not in text
+
+
+def test_performance_page_filters_by_account(env):
+    at = run('pages/3_📊_績效分析.py')
+    next(s for s in at.selectbox if '證券戶' in s.label).set_value('B').run()
     assert not at.exception
-    assert env['fetched'] == [['0050', '2330']]
-    at.run()  # 60 秒內重跑不重複抓
-    assert len(env['fetched']) == 1
-    at.session_state['price_attempt_ts'] -= 60
-    at.run()
-    assert len(env['fetched']) == 2
+    assert at.dataframe[0].value['交易帳戶'].tolist() == ['B']
 
 
 def test_account_page_filters_by_account(env):
-    at = run('pages/1_Account_Management.py')
+    at = run('pages/1_📝_帳務管理.py')
     select = next(s for s in at.selectbox if '檢視證券戶' in s.label)
-    assert select.options == ['全部 (合計)', 'A', 'B', 'C']
+    assert select.options == ['全部 (合計)', 'A', 'B']
     select.set_value('A').run()
     assert not at.exception
     assert at.dataframe[0].value['庫存股數'].tolist() == [1000]
@@ -105,14 +106,14 @@ def test_account_page_filters_by_account(env):
 def test_monitor_change_percent(env, monkeypatch, change, expected):
     monkeypatch.setattr(market_data, 'get_batch_detailed_quotes',
                         lambda ids: {'2330': {'price': 150.0, 'change_pct': change, 'volume': 1}})
-    at = run('pages/2_Realtime_Monitoring.py')
-    table = at.dataframe[0].value.set_index('代號')
+    at = run('pages/2_🚀_盤中監控.py')
+    table = next(d.value for d in at.dataframe if '代號' in d.value.columns).set_index('代號')
     assert table.loc['2330', '漲跌幅'] == expected
     assert table.loc['0050', '漲跌幅'] == '-'
 
 
 def test_debug_page_runs(env):
-    run('pages/9_Debug_Tool.py')
+    run('pages/9_🐞_除錯工具.py')
 
 
 @pytest.mark.parametrize('days_ago,warned', [(3, False), (20, True)])
@@ -121,5 +122,5 @@ def test_stale_history_warning(env, monkeypatch, days_ago, warned):
     monkeypatch.setattr(database, 'load_asset_history',
                         lambda: pd.DataFrame({'日期': [str(day)], '總資產': [100]}))
     at = run()
-    assert any('14 天' in w.value for w in at.warning) == warned
+    assert any('14 天' in m.value for m in at.markdown) == warned
     assert any(str(day) in c.value for c in at.caption)
