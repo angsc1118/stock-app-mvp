@@ -2,6 +2,7 @@
 # 檔案名稱: market_data.py
 # 
 # 修改歷程:
+# 2027-01-02: [Feat] 技術指標新增季線乖離率 (Bias60)；「排除今日」改用台灣日期判斷
 # 2026-12-31: [Fix] 股價抓不到時回傳 None 而非 0；新增 refresh_prices，更新失敗時沿用前次股價並提示
 # 2025-12-04 16:30:00: [UI] 導入視覺優化方案：使用紅綠圓形(🔴/🟢)、天氣符號(🌤️/🌧️)與火箭(🚀)
 # 2025-12-03 14:10:00: [Feat] 新增「月線趨勢判斷」：比較末兩日 MA20
@@ -154,7 +155,8 @@ def get_technical_analysis(symbol, api_key):
         debug_info = last_3_rows.to_dict('records') 
 
         # 排除今日
-        today_str = datetime.now().strftime('%Y-%m-%d')
+        # 主機可能使用 UTC，台灣早上 8 點前會把前一日誤認為今日，因此固定用台灣日期
+        today_str = (datetime.utcnow() + timedelta(hours=8)).strftime('%Y-%m-%d')
         last_date_str = df.iloc[-1]['date'].strftime('%Y-%m-%d')
         
         df_calc = df.copy()
@@ -209,10 +211,16 @@ def get_technical_analysis(symbol, api_key):
         if pd.notna(ma20) and ma20 > 0:
             bias = (price - ma20) / ma20 * 100
 
+        # 季線乖離率：股價在季線之上為正、之下為負；未滿 60 個交易日時為 None
+        bias60 = None
+        if pd.notna(ma60) and ma60 > 0:
+            bias60 = round((price - ma60) / ma60 * 100, 2)
+
         return {
             'MA20': round(ma20, 2) if pd.notna(ma20) else 0,
             'Vol10': int(vol10) if pd.notna(vol10) else 0,
             'Bias': round(bias, 2),
+            'Bias60': bias60,
             'Signal': " ".join(signals) if signals else "-",
             'debug_info': debug_info
         }
