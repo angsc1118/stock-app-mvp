@@ -2,7 +2,7 @@
 # 檔案名稱: market_data.py
 # 
 # 修改歷程:
-# 2027-01-02: [Feat] 技術指標新增季線乖離率 (Bias60)；「排除今日」改用台灣日期判斷
+# 2027-01-02: [Feat] 技術指標新增季線乖離率 (Bias60)；更新股價時一併記錄當日漲跌幅；「排除今日」改用台灣日期判斷
 # 2026-12-31: [Fix] 股價抓不到時回傳 None 而非 0；新增 refresh_prices，更新失敗時沿用前次股價並提示
 # 2025-12-04 16:30:00: [UI] 導入視覺優化方案：使用紅綠圓形(🔴/🟢)、天氣符號(🌤️/🌧️)與火箭(🚀)
 # 2025-12-03 14:10:00: [Feat] 新增「月線趨勢判斷」：比較末兩日 MA20
@@ -48,21 +48,33 @@ def get_price_from_fugle(symbol, api_key):
     """單純取得價格"""
     return price_from_quote(get_quote(symbol, api_key))
 
+def change_pct_from_quote(quote):
+    """由報價算出當日漲跌幅 (%)；當日尚無成交時回傳 None"""
+    # 不用 changePercent，因為它包含試撮。參考價已反映除權息，所以優先於昨收。
+    close = quote.get('closePrice') if quote else None
+    base = (quote.get('referencePrice') or quote.get('previousClose')) if quote else None
+    if not close or not base: return None
+    return round((float(close) - float(base)) / float(base) * 100, 2)
+
 def get_realtime_prices(stock_list):
-    """批次取得價格"""
+    """批次取得價格；同一份報價算出的當日漲跌幅寫入 session 的 change_pcts"""
     if "fugle_api_key" not in st.secrets: return {}
     api_key = st.secrets["fugle_api_key"]
-    prices = {}
+    prices, changes = {}, {}
     progress_bar = st.progress(0)
     total = len(stock_list)
     
     for i, symbol in enumerate(stock_list):
-        price = get_price_from_fugle(symbol, api_key)
-        if price is not None: prices[symbol] = price
+        quote = get_quote(symbol, api_key)
+        price = price_from_quote(quote)
+        if price is not None:
+            prices[symbol] = price
+            changes[symbol] = change_pct_from_quote(quote)
         progress_bar.progress((i + 1) / total)
         time.sleep(0.1)
         
     progress_bar.empty()
+    st.session_state["change_pcts"] = {**st.session_state.get("change_pcts", {}), **changes}
     return prices
 
 def refresh_prices(stock_list):

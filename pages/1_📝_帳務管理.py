@@ -2,7 +2,7 @@
 # 檔案名稱: pages/1_📝_帳務管理.py
 # 
 # 修改歷程:
-# 2027-01-02: [Feat] 持股庫存新增「距季線 % (昨收)」
+# 2027-01-02: [Feat] 持股庫存新增「漲跌幅」「距季線 % (昨收)」，移除平均成本與目前市價並調整欄位順序
 # 2026-12-31: [Feat] 買賣可記錄理由、停損價與目標價；庫存可依證券戶檢視；缺股價時不再顯示虧損 100%
 # 2025-12-11 13:30:00: [Feat] 第三階段：交易輸入整合 (支援還款 + 目標選擇)
 # 2025-12-11 11:45:00: [Fix] 修正 Session State 修改錯誤
@@ -306,6 +306,8 @@ if not df_raw.empty:
     if not df_unrealized.empty:
         df_unrealized['技術訊號'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('Signal', '-'))
         df_unrealized['月線(20MA)'] = df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('MA20') or float('nan'))
+        change_pcts = st.session_state.get("change_pcts", {})
+        df_unrealized['漲跌幅'] = pd.to_numeric(df_unrealized['股票代號'].map(lambda x: change_pcts.get(x)))
         df_unrealized[MA60_GAP] = pd.to_numeric(df_unrealized['股票代號'].map(lambda x: ta_data.get(x, {}).get('Bias60')))
         df_inventory_display = df_unrealized
 
@@ -377,18 +379,18 @@ with tab1:
                         hide_index=True
                     )
 
-        display_cols = ['股票', '庫存股數', '平均成本', '目前市價', '月線(20MA)', MA60_GAP, '技術訊號', '股票市值', '未實現損益', '報酬率 (%)', '佔總資產比例 (%)']
+        display_cols = ['股票', '庫存股數', '漲跌幅', '月線(20MA)', '技術訊號', MA60_GAP, '股票市值', '未實現損益', '報酬率 (%)', '佔總資產比例 (%)']
         final_cols = [c for c in display_cols if c in df_inventory_display.columns]
 
         format_dict = {
-            "庫存股數": "{:,.0f}", "平均成本": "{:,.2f}", "目前市價": "{:,.2f}",
+            "庫存股數": "{:,.0f}", "漲跌幅": "{:+,.2f}%",
             "月線(20MA)": "{:,.2f}", MA60_GAP: "{:+,.2f}%", "股票市值": "{:,.0f}", "未實現損益": "{:,.0f}", 
             "報酬率 (%)": "{:,.2f}%", "佔總資產比例 (%)": "{:,.2f}%"
         }
         
         st_df = df_inventory_display[final_cols].style\
             .format(format_dict, na_rep="—")\
-            .map(style_tw_stock_profit_loss, subset=['未實現損益', MA60_GAP])\
+            .map(style_tw_stock_profit_loss, subset=['漲跌幅', '未實現損益', MA60_GAP])\
             .map(highlight_severe_loss, subset=['報酬率 (%)'])
             
         st.dataframe(st_df, use_container_width=True, height=600, placeholder="—")

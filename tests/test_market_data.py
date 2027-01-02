@@ -49,3 +49,27 @@ def test_taiwan_date_before_8am(monkeypatch):
         def utcnow(cls): return cls(2026, 12, 30, 23, 0)
     monkeypatch.setattr(market_data, 'datetime', Clock)
     assert analyse(monkeypatch, [100] * 59 + [110], '2026-12-30')['Bias60'] == pytest.approx(9.82, abs=0.01)
+
+
+@pytest.mark.parametrize('quote,expected', [
+    ({'closePrice': 568, 'referencePrice': 566, 'previousClose': 566}, 0.35),
+    ({'closePrice': 95, 'referencePrice': 96, 'previousClose': 100}, -1.04),  # 除息日以參考價計算
+    ({'closePrice': 100, 'referencePrice': 100, 'changePercent': 9.9}, 0),  # 不採用含試撮的漲跌幅
+    ({'previousClose': 100, 'referencePrice': 100, 'changePercent': 9.9}, None),
+    (None, None),
+])
+def test_change_pct(quote, expected):
+    assert market_data.change_pct_from_quote(quote) == expected
+
+
+def test_refresh_keeps_price_and_change_together(monkeypatch):
+    """抓不到的股票沿用前次的股價與漲跌幅"""
+    quotes = {'2330': {'closePrice': 110, 'referencePrice': 100}}
+    state = {'realtime_prices': {'0050': 60.0}, 'change_pcts': {'0050': 1.0, '2330': 5.0}}
+    monkeypatch.setattr(market_data, 'get_quote', lambda s, k: quotes.get(s))
+    monkeypatch.setattr(market_data.time, 'sleep', lambda s: None)
+    monkeypatch.setattr(market_data.st, 'secrets', {'fugle_api_key': 'key'})
+    monkeypatch.setattr(market_data.st, 'session_state', state)
+    market_data.refresh_prices(['2330', '0050'])
+    assert state['realtime_prices'] == {'2330': 110.0, '0050': 60.0}
+    assert state['change_pcts'] == {'2330': 10.0, '0050': 1.0}
