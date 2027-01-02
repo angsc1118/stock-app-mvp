@@ -150,3 +150,17 @@ def test_account_mismatch_only_lists_recent_sales(env, monkeypatch, days_ago, sh
     assert any('對不上' in e.label for e in at.expander) == shown
     assert next(d.value for d in at.dataframe if '庫存股數' in d.value.columns)['股票'].tolist() == ['N2454(2454)']
     assert not any('對不上' in e.label for e in run().expander), '首頁不再顯示'
+
+
+def test_account_page_holdings_columns(env):
+    at = AppTest.from_file(str(ROOT / 'pages/1_📝_帳務管理.py'), default_timeout=20)
+    at.session_state['change_pcts'] = {'2330': 1.25, '0050': None}
+    at.session_state['ta_data'] = {'2330': {'Bias60': -3.5}, '0050': {'Signal': '無資料'}}
+    at.run()
+    assert not at.exception
+    table = next(d.value for d in at.dataframe if '庫存股數' in d.value.columns).set_index('股票')
+    assert table.columns.tolist() == ['庫存股數', '漲跌幅', '月線(20MA)', '技術訊號', '距季線 % (昨收)', '股票市值',
+                                      '未實現損益', '報酬率 (%)', '佔總資產比例 (%)']
+    assert table['漲跌幅']['N2330(2330)'] == 1.25 and pd.isna(table['漲跌幅']['N0050(0050)'])
+    gap = table['距季線 % (昨收)']
+    assert gap['N2330(2330)'] == -3.5 and pd.isna(gap['N0050(0050)'])
